@@ -221,7 +221,8 @@ const FELT_MS = 200;
 // 酒馆在后台时浏览器会节流，那段时间的帧时长不代表卡；回到前台后 0.5 秒内的也不算
 let hiddenNow = document.visibilityState === 'hidden', visibleAt = -1e9;
 document.addEventListener('visibilitychange', () => { hiddenNow = document.visibilityState === 'hidden'; if (!hiddenNow) visibleAt = now(); });
-const countable = start => !hiddenNow && start > visibleAt + 500;
+let probeWin = [Infinity, -Infinity]; // 查 CSS 自己会故意反复重算样式，这段时间的帧不算账
+const countable = start => !hiddenNow && start > visibleAt + 500 && !(start >= probeWin[0] - 50 && start <= probeWin[1] + 500);
 function addFrame(op, start, dur, block) {
     recentFrames.push([start + dur, dur]);
     if (!op) return;
@@ -299,7 +300,7 @@ function instrument(win, fixedOwner) {
             constructor(cb, ...rest) {
                 const snap = fixedOwner ? null : snapStack();
                 let owner = fixedOwner || null;
-                const resolve = () => owner ||= ownerFromStack(snap);
+                const resolve = () => owner ||= realmOwner(cb, ownerFromStack(snap));
                 super(function (records, obs) {
                     const t = enter();
                     try { return cb.call(this, records, obs); } finally { tally(resolve(), kind, leave(t), records?.length || 0); }
@@ -317,7 +318,7 @@ function instrument(win, fixedOwner) {
     if (settings.wrapTimers) {
         const st = win.setTimeout, si = win.setInterval, ci = win.clearInterval, raf = win.requestAnimationFrame;
         const fnOwner = new WeakMap();
-        const ownerOf = fn => { let o = fnOwner.get(fn); if (!o) { o = who(); fnOwner.set(fn, o); } return o; };
+        const ownerOf = fn => { let o = fnOwner.get(fn); if (!o) { o = fixedOwner || realmOwner(fn, ownerFromStack()); fnOwner.set(fn, o); } return o; };
         win.setTimeout = function (fn, ms, ...a) {
             if (typeof fn !== 'function' || selfDepth || !settings.recording) return st.call(win, fn, ms, ...a);
             let owner = fixedOwner || fnOwner.get(fn);
@@ -327,7 +328,7 @@ function instrument(win, fixedOwner) {
                 try { return fn.apply(this, arguments); } finally {
                     const ms = leave(t);
                     if (!owner && ms < 0.05) tally('tiny', '零碎延时回调（每次不到 0.05ms，不追查来源）', ms);
-                    else { if (!owner) { owner = ownerFromStack(snap); fnOwner.set(fn, owner); } tally(owner, '延时回调', ms); }
+                    else { if (!owner) { owner = realmOwner(fn, ownerFromStack(snap)); fnOwner.set(fn, owner); } tally(owner, '延时回调', ms); }
                 }
             }, ms, ...a);
         };
@@ -404,9 +405,21 @@ instrument(window, null);
 
 // 同源 iframe（酒馆助手脚本、消息美化）也插桩，归到 iframe 自己名下
 const frameSeen = new WeakSet();
+const frameRefs = []; // 能遍历的弱引用，给 realmOwner 用
+// 调用栈只看得到 about:srcdoc 时，用「这个函数是在哪个页面里创建的」认出是哪个 iframe
+function realmOwner(fn, fallback) {
+    if (typeof fn !== 'function' || !String(fallback).startsWith('iframe:')) return fallback;
+    for (let i = frameRefs.length - 1; i >= 0; i--) {
+        const el = frameRefs[i].deref();
+        if (!el) { frameRefs.splice(i, 1); continue; }
+        try { const w = el.contentWindow; if (w && fn instanceof w.Function) return ownerFromFrame(el); } catch {}
+    }
+    return fallback;
+}
 function watchFrame(el) {
     if (frameSeen.has(el)) return;
     frameSeen.add(el);
+    if (typeof WeakRef === 'function') frameRefs.push(new WeakRef(el));
     const hook = () => {
         try {
             const w = el.contentWindow;
@@ -630,6 +643,19 @@ function checkup() {
         const all = document.getElementsByTagName('*');
         r.nodes = all.length;
         r.mes = document.querySelectorAll('#chat .mes').length;
+        // 元素都在哪：关着的面板（display:none）基本不参与排版，开着的才贵
+        const regions = [['#chat', '聊天区'], ['#WorldInfo', '世界书'], ['#right-nav-panel', '角色卡面板'], ['#left-nav-panel', 'AI 配置 / 预设'],
+            ['#rm_extensions_block', '扩展面板'], ['#user-settings-block', '用户设置'], ['#AdvancedFormatting', '高级格式'], ['#PersonaManagement', '用户身份'], ['#Backgrounds', '背景']];
+        let counted = 0;
+        r.regions = regions.map(([q, name]) => {
+            const el = document.querySelector(q);
+            if (!el) return null;
+            const n = el.getElementsByTagName('*').length; counted += n;
+            const open = !el.classList.contains('closedDrawer') && getComputedStyle(el).display !== 'none';
+            return { name, n, open };
+        }).filter(Boolean).sort((a, b) => b.n - a.n);
+        r.regions.push({ name: '其他', n: all.length - counted, open: true });
+        r.wiEntries = document.querySelectorAll('#world_popup_entries_list .world_entry').length;
         const frames = [...document.querySelectorAll('iframe')];
         r.iframes = frames.length;
         r.thScripts = frames.map(f => ownerFromFrame(f)).filter(k => k.startsWith('th:')).map(k => k.slice(3));
@@ -739,6 +765,7 @@ async function cssProbe(onProgress) {
         return r;
     };
     probing = true; selfDepth++;
+    probeWin = [now(), Infinity];
     const look = () => {
         const b = getComputedStyle(document.body), bg = document.getElementById('bg1') || document.getElementById('bg_custom');
         return [b.backgroundColor, b.backgroundImage, b.color, bg ? getComputedStyle(bg).backgroundImage : ''].join('|');
@@ -834,6 +861,7 @@ async function cssProbe(onProgress) {
         const lookAfter = look();
         if (lastProbe) lastProbe.restoreOk = lookAfter === lookBefore;
         if (lookAfter !== lookBefore) console.warn('[听诊喵] 查 CSS 后样式和之前不一样', { lookBefore, lookAfter });
+        probeWin[1] = now();
         selfDepth--; probing = false;
     }
 }
@@ -1050,6 +1078,7 @@ function opMarkdown(op) {
 }
 function checkMarkdown(c) {
     return ['## 体检', `- 页面元素 ${c.nodes}，聊天消息 ${c.mes} 条，内嵌页面 ${c.iframes} 个${c.thScripts.length ? '（酒馆助手脚本：' + c.thScripts.join('、') + '）' : ''}`,
+        `- 元素分布：${(c.regions || []).map(x => `${x.name} ${x.n}${x.open ? '' : '（关着）'}`).join('、')}${c.wiEntries ? `；世界书当前页 ${c.wiEntries} 个条目` : ''}`,
         `- CSS 规则 ${c.cssRules} 条，@font-face ${c.fontFaceRules} 条；最大：${c.bigSheets.map(s => s.name + '(' + s.n + ')').join('、')}`,
         `- 字体：登记 ${c.fontsTotal}，已加载 ${c.fontsLoaded}`,
         `- 毛玻璃 ${c.blur} 处，滤镜 ${c.filter} 处，正在播放的动画 ${c.animTotal} 个${c.heap != null ? `，脚本内存 ${c.heap} MB` : ''}`,
@@ -1243,7 +1272,9 @@ var ui = (() => {
                 const li = (k, v, tip) => h('li', {}, h('b', {}, k), '：', v, tip ? h('span', { class: 'tzm-tip' }, '　' + tip) : null);
                 body.append(h('p', { class: 'tzm-hint' }, `${c.at} 的快照。没有标准答案，主要用来前后对比（比如换主题前后各体检一次）。`, ' ', btn('重新体检', () => { lastCheck = checkup(); render(); })));
                 body.append(h('ul', { class: 'tzm-check' },
-                    li('页面元素', `${c.nodes} 个`, `其中聊天消息 ${c.mes} 条。元素越多，每次排版越久`),
+                    li('页面元素', `${c.nodes} 个`, `元素越多，每次排版越久`),
+                    li('元素都在哪', (c.regions || []).filter(x => x.n >= 200).map(x => `${x.name} ${x.n}${x.open ? '' : '（关着）'}`).join('、'),
+                        c.wiEntries > 30 ? `世界书一页摊开了 ${c.wiEntries} 个条目，把世界书底部「每页条目数」调到 20 左右会轻很多` : ''),
                     li('内嵌页面', `${c.iframes} 个`, c.thScripts.length ? '酒馆助手脚本：' + c.thScripts.join('、') : ''),
                     li('CSS 规则', `${c.cssRules} 条`, '最多的：' + c.bigSheets.slice(0, 3).map(s => `${s.name}(${s.n})`).join('、')),
                     li('字体', `登记 ${c.fontsTotal} 个，已加载 ${c.fontsLoaded} 个`, c.fontFaceRules > 50 ? `@font-face ${c.fontFaceRules} 条，是分片字体` : ''),
