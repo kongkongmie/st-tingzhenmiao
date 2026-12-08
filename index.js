@@ -9,7 +9,7 @@
 const SELF_DIR = '/third-party/st-tingzhenmiao/';
 const now = () => performance.now();
 const SETTINGS_KEY = 'tzm:settings';
-const DEFAULTS = { recording: true, widget: true, wrapTimers: true, wrapListeners: true, opGap: 1500, pos: null };
+const DEFAULTS = { recording: true, widget: true, wrapTimers: true, wrapListeners: true, opGap: 1500, pos: null, qrButton: true };
 const settings = (() => {
     try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') }; } catch { return { ...DEFAULTS }; }
 })();
@@ -140,6 +140,7 @@ function closeOp() {
     if (cur.added >= 500) cur.notes.push({ t: cur.t1 - cur.t0, text: `这期间页面新增了 ${cur.added} 个元素（现在一共 ${cur.nodes} 个）。元素越多，每次重算排版越久` });
     // 后台账没东西就扔掉
     if (cur.kind === '后台' && cur.frameMs < 100 && totalCb(cur) < 100) ops.splice(ops.indexOf(cur), 1);
+    else if (worth(cur)) blackbox?.keep(cur);
     cur = null;
     ui?.dirty();
 }
@@ -215,15 +216,28 @@ function scriptOwner(s) {
     return best ? [best.owner, best.kind] : ['self', ''];
 }
 
+// 「感觉得到的卡」：一下超过 0.2 秒。比这短的（50~200ms）只会让滚动略掉帧，手机上基本感觉不到
+const FELT_MS = 200;
+// 酒馆在后台时浏览器会节流，那段时间的帧时长不代表卡；回到前台后 0.5 秒内的也不算
+let hiddenNow = document.visibilityState === 'hidden', visibleAt = -1e9;
+document.addEventListener('visibilitychange', () => { hiddenNow = document.visibilityState === 'hidden'; if (!hiddenNow) visibleAt = now(); });
+const countable = start => !hiddenNow && start > visibleAt + 500;
+function addFrame(op, start, dur, block) {
+    recentFrames.push([start + dur, dur]);
+    if (!op) return;
+    op.frames++; op.frameMs += dur; op.blockMs += block;
+    if (dur >= FELT_MS) op.felt = (op.felt || 0) + 1;
+    if (dur > op.longest) op.longest = dur;
+}
 if (loafSupported) {
     new PerformanceObserver(list => {
         for (const f of list.getEntries()) {
+            if (!countable(f.startTime)) continue;
             const end = f.startTime + f.duration;
-            recentFrames.push([end, f.duration]);
             const op = bucket();
+            // blockingDuration = 真正点不动的时间（每段长任务超出 50ms 的部分 + 渲染）；duration 还含任务之间的空档，会把卡顿夸大好几倍
+            addFrame(op, f.startTime, f.duration, f.blockingDuration ?? Math.max(0, f.duration - 50));
             if (!op) continue;
-            op.frames++; op.frameMs += f.duration; op.blockMs += f.blockingDuration || 0;
-            if (f.duration > op.longest) op.longest = f.duration;
             op.last = Math.max(op.last, end);
             let scriptMs = 0, forced = 0;
             for (const s of f.scripts || []) {
@@ -258,11 +272,10 @@ if (loafSupported) {
 } else if (PerformanceObserver.supportedEntryTypes?.includes('longtask')) {
     new PerformanceObserver(list => {
         for (const e of list.getEntries()) {
-            recentFrames.push([e.startTime + e.duration, e.duration]);
+            if (!countable(e.startTime)) continue;
             const op = bucket();
+            addFrame(op, e.startTime, e.duration, Math.max(0, e.duration - 50));
             if (!op) continue;
-            op.frames++; op.frameMs += e.duration; op.blockMs += Math.max(0, e.duration - 50);
-            if (e.duration > op.longest) op.longest = e.duration;
             addLf(op, '?', e.duration);
         }
         ui?.dirty();
@@ -726,6 +739,11 @@ async function cssProbe(onProgress) {
         return r;
     };
     probing = true; selfDepth++;
+    const look = () => {
+        const b = getComputedStyle(document.body), bg = document.getElementById('bg1') || document.getElementById('bg_custom');
+        return [b.backgroundColor, b.backgroundImage, b.color, bg ? getComputedStyle(bg).backgroundImage : ''].join('|');
+    };
+    const lookBefore = look();
     const custom = document.getElementById('custom-style');
     const customSheet = custom?.sheet;
     const extra = new CSSStyleSheet();
@@ -809,18 +827,114 @@ async function cssProbe(onProgress) {
         body.style.marginRight = oldMargin;
         if (chatDisplay !== null) document.getElementById('chat').style.display = chatDisplay;
         root.classList.remove('tzm-probe'); root.style.removeProperty('--tzm-probe');
+        // 咩咩遇到过查完掉背景：每份样式表再拨一下开关，主题 CSS 重新解析一遍，让浏览器从头算
+        for (const [sh, d] of disabledBefore) { try { sh.disabled = !d; sh.disabled = d; } catch {} }
+        if (custom?.isConnected) custom.textContent = custom.textContent;
+        void document.body.offsetHeight;
+        const lookAfter = look();
+        if (lastProbe) lastProbe.restoreOk = lookAfter === lookBefore;
+        if (lookAfter !== lookBefore) console.warn('[听诊喵] 查 CSS 后样式和之前不一样', { lookBefore, lookAfter });
         selfDepth--; probing = false;
     }
 }
+async function saveToServer(text, tag = 'report') {
+    const ctx = window.SillyTavern?.getContext?.();
+    const d = new Date(), pad = n => String(n).padStart(2, '0');
+    const name = `tingzhenmiao-${tag}-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.md`;
+    const bytes = new TextEncoder().encode(text);
+    let bin = ''; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    const headers = ctx?.getRequestHeaders?.() || { 'Content-Type': 'application/json' };
+    const r = await fetch('/api/files/upload', { method: 'POST', headers, body: JSON.stringify({ name, data: btoa(bin) }) });
+    if (!r.ok) throw new Error('酒馆拒绝了上传：' + r.status + ' ' + (await r.text()).slice(0, 80));
+    return (await r.json()).path || name;
+}
 function probeMarkdown(p) {
     if (!p) return '';
-    const L = ['## 查 CSS（' + p.at + '，页面元素 ' + p.nodes + ' 个）',
+    const L = ['## 查 CSS（' + p.at + '，页面元素 ' + p.nodes + ' 个' + (p.restoreOk === false ? '；⚠️ 查完后样式和之前不完全一样' : '') + '）',
         `现在整页重算一次：${fmt(p.base.total)}（换 class ${fmt(p.base.cls)}、改变量 ${fmt(p.base.vars)}、宽度变 1px ${fmt(p.base.layout)}）`];
     const top = p.bySheet.filter(x => x.saved > 5).slice(0, 6);
     if (top.length) { L.push('', '关掉哪份样式表能省多少：'); for (const x of top) L.push(`- ${x.name}（${x.els != null ? x.els + ' 个元素' : x.rules + ' 条规则'}）：省 ${fmt(x.saved)}`); }
     const sec = p.bySection.filter(x => x.saved > 5).slice(0, 6);
     if (sec.length) { L.push('', '主题 CSS 里去掉哪一段能省多少：'); for (const x of sec) L.push(`- 「${x.name}」：省 ${fmt(x.saved)}（换 class ${fmt(x.b0.cls - x.m.cls)} / 变量 ${fmt(x.b0.vars - x.m.vars)} / 排版 ${fmt(x.b0.layout - x.m.layout)}）`); }
     return L.join('\n') + '\n';
+}
+
+// ════════════════ 8c. 黑匣子：页面崩了 / 被系统重载也留得下记录；面板为什么被关上 ════════════════
+// 手机内存不够时，系统会直接把页面杀掉重载 —— 看起来就像「世界书掉回了聊天页」。
+// 每 3 秒往 localStorage 写一次心跳；正常离开（pagehide）会标记 clean。下次启动时心跳没标 clean = 上次是意外中断。
+const HB_KEY = 'tzm:hb', LOG_KEY = 'tzm:log', PREV_KEY = 'tzm:prev';
+var blackbox = (() => {
+    let prev = null, prevLog = [];
+    try { prev = JSON.parse(localStorage.getItem(HB_KEY) || 'null'); } catch {}
+    try { prevLog = JSON.parse(localStorage.getItem(LOG_KEY) || '[]'); } catch {}
+    const crashed = !!(prev && !prev.clean && Date.now() - prev.t < 12 * 3600e3);
+    // 上一次会话的卡顿记录挪到 prev，这次从空的开始
+    try {
+        if (prevLog.length) localStorage.setItem(PREV_KEY, JSON.stringify({ hb: prev, crashed, log: prevLog }));
+        localStorage.removeItem(LOG_KEY);
+    } catch {}
+    let stored = null;
+    try { stored = JSON.parse(localStorage.getItem(PREV_KEY) || 'null'); } catch {}
+    const heap = () => performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : null;
+    let nodes = 0, beat = 0;
+    function write(clean) {
+        try {
+            if (beat++ % 5 === 0) nodes = document.getElementsByTagName('*').length;
+            const open = [...document.querySelectorAll('.drawer-content.openDrawer')].map(d => d.id).filter(Boolean);
+            localStorage.setItem(HB_KEY, JSON.stringify({ t: Date.now(), clean, heap: heap(), nodes, op: cur?.name || '', open, vis: document.visibilityState }));
+        } catch {}
+    }
+    // 卡顿超过 0.2 秒的账，结账时存一份（最多 12 笔）；正在进行的大账每次心跳也存，崩在半路也留得下
+    function keep(op) {
+        try {
+            const log = JSON.parse(localStorage.getItem(LOG_KEY) || '[]').filter(x => x.id !== op.id);
+            log.push({ id: op.id, wall: op.wall, md: opMarkdown(op) });
+            while (log.length > 12 || JSON.stringify(log).length > 120000) log.shift();
+            localStorage.setItem(LOG_KEY, JSON.stringify(log));
+        } catch {}
+    }
+    return { crashed, prev, stored, write, keep, heap };
+})();
+addEventListener('pagehide', () => blackbox.write(true));
+document.addEventListener('visibilitychange', () => blackbox.write(document.visibilityState === 'hidden'));
+
+// 面板被关上时记下原因：酒馆的规则是「按到打开的面板外面就关」
+const DRAWER_ZH = { WorldInfo: '世界书', 'right-nav-panel': '角色卡面板', 'left-nav-panel': 'AI 配置面板', 'user-settings-block': '用户设置', rm_extensions_block: '扩展面板', PersonaManagement: '用户身份', Backgrounds: '背景', AdvancedFormatting: '高级格式', 'rm_api_block': 'API 连接' };
+let lastDown = null;
+const onDown = e => { lastDown = { t: now(), el: e.target, desc: describeEl(e.target), inOpen: !!e.target.closest?.('.openDrawer') }; };
+function describeEl(el) {
+    if (!el?.closest) return '?';
+    if (el.closest('#tzm-root')) return '听诊喵';
+    const d = describe(el);
+    return (d.text || d.id || sel(el)).slice(0, 24);
+}
+selfDepth++;
+document.addEventListener('pointerdown', onDown, true);
+document.addEventListener('touchstart', onDown, { capture: true, passive: true });
+selfDepth--;
+const drawerSeen = new WeakSet();
+let drawerMo = null;
+function watchDrawers() {
+    drawerMo ||= new ORIG.MutationObserver(recs => {
+        for (const r of recs) {
+            const was = (r.oldValue || '').includes('openDrawer'), is = r.target.classList.contains('openDrawer');
+            if (was === is) continue;
+            const name = DRAWER_ZH[r.target.id] || r.target.id || '面板';
+            if (is) { note(`打开了${name}`); continue; }
+            let why = '（不是点击触发的，是代码关的）';
+            if (lastDown && now() - lastDown.t < 1500) {
+                why = lastDown.el?.isConnected === false
+                    ? `（你按的「${lastDown.desc}」在按下时已经被页面重新画掉了——多半是卡住期间按的，酒馆以为你按到了面板外面）`
+                    : lastDown.inOpen ? `（按的是「${lastDown.desc}」）` : `（酒馆以为你按到了面板外面：「${lastDown.desc}」）`;
+            }
+            note(`${name}被关上了${why}`);
+        }
+    });
+    for (const d of document.querySelectorAll('.drawer-content')) {
+        if (drawerSeen.has(d)) continue;
+        drawerSeen.add(d);
+        drawerMo.observe(d, { attributes: true, attributeFilter: ['class'], attributeOldValue: true });
+    }
 }
 
 // ════════════════ 9. 诊断：说人话 ════════════════
@@ -891,16 +1005,20 @@ function advice(c) {
     return '';
 }
 function verdict(op) {
-    const stuck = op.frameMs, busy = totalCb(op);
+    const stuck = op.blockMs, longest = op.longest, felt = op.felt || 0;
     const cs = culprits(op).filter(c => c.k !== 'self');
-    if (stuck < 50 && busy < 50) return { level: 'ok', head: '不卡', text: '这次操作期间页面一直能及时响应。' };
     const total = cs.reduce((s, c) => s + c.score, 0) || 1;
     const top = cs[0];
-    const head = stuck >= 50 ? `卡住 ${fmtS(stuck)}` : `后台忙了 ${fmtS(busy)}`;
-    let text = stuck >= 50 ? `页面一共有 ${fmtS(stuck)} 没法响应你。` : '没有明显卡住，但后台一直在忙。';
-    if (top) text += `主要是「${nameOf(top.k)}」（约 ${Math.round(top.score / total * 100)}%）。`;
-    return { level: stuck > 1000 ? 'bad' : stuck > 200 ? 'warn' : 'ok', head, text };
+    const blame = top ? `主要是「${nameOf(top.k)}」（约 ${Math.round(top.score / total * 100)}%）。` : '';
+    if (longest < FELT_MS && stuck < FELT_MS)
+        return { level: 'ok', head: '不卡', text: '没有感觉得到的卡顿' + (longest >= 50 ? `（最长一下 ${fmt(longest)}，感觉不到）` : '') + '。' };
+    const level = longest >= 1000 || stuck >= 3000 ? 'bad' : 'warn';
+    const head = longest >= FELT_MS ? `最长卡 ${fmtS(longest)}` : `零碎卡 ${fmtS(stuck)}`;
+    const text = (felt ? `明显卡了 ${felt} 下（每下超过 0.2 秒），最长一下 ${fmtS(longest)}；` : `没有单下超过 0.2 秒的，但小卡顿多；`)
+        + `合起来大约 ${fmtS(stuck)} 点不动。` + blame;
+    return { level, head, text };
 }
+const worth = o => o.longest >= FELT_MS || o.blockMs >= FELT_MS;
 // 兼容报告里的旧称呼
 function diagnose(op) { const v = verdict(op); return [v.text]; }
 
@@ -941,6 +1059,7 @@ function checkMarkdown(c) {
 }
 function reportMarkdown(list, check) {
     const L = [`# 听诊喵报告 ${new Date().toLocaleString()}`, `浏览器：${navigator.userAgent}`, `能否点名到具体插件：${loafSupported ? '能' : '不能（这个浏览器只给卡顿时长）'}`, ''];
+    if (blackbox?.crashed) { const hb = blackbox.prev || {}; L.push(`> ⚠️ 这次打开之前，页面是意外中断的（最后记录 ${hb.t ? new Date(hb.t).toLocaleString() : '?'}，${hb.vis === 'hidden' ? '在后台' : '在前台'}，内存 ${hb.heap ?? '?'} MB，元素 ${hb.nodes || '?'} 个，开着 ${(hb.open || []).join('、') || '无'}，正在 ${hb.op || '无'}）`, ''); }
     if (check) L.push(checkMarkdown(check));
     if (lastProbe) L.push(probeMarkdown(lastProbe));
     L.push('## 账本（最卡的在前）');
@@ -1024,6 +1143,7 @@ var ui = (() => {
             h('span', { class: 'tzm-state' }),
             h('span', { class: 'tzm-grow' }),
             btn('复制报告', copyReport, 'tzm-primary', '把最卡的几次 + 体检结果复制下来，粘给阿青'),
+            btn('存到电脑', () => saveReport(fullReport(), 'report'), 'tzm-primary', '存进酒馆的数据文件夹，阿青能直接打开看，不用复制粘贴'),
             btn('标记', () => { const n = prompt('给接下来要做的操作起个名字（比如「换字体」）：', ''); if (n) openOp(n, '手动'); }, '', '自动没认出你的操作时，手动开一笔账'),
             btn('清空', () => { ops.length = 0; cur = null; render(); }),
             btn('暂停', () => { settings.recording = !settings.recording; saveSettings(); if (!settings.recording) closeOp(); render(); }, 'tzm-rec'),
@@ -1034,6 +1154,8 @@ var ui = (() => {
         panel.append(bar, tabs, body);
         root.append(panel, pill);
         root.addEventListener('keydown', e => e.stopPropagation());
+        // 酒馆在 <html> 上听 touchstart / mousedown：按到打开的面板外面就把面板关掉。按听诊喵不该关你的世界书
+        for (const t of ['mousedown', 'touchstart']) root.addEventListener(t, e => e.stopPropagation(), { passive: true });
         document.body.append(root);
         root.hidden = !settings.widget;
         makeDraggable();
@@ -1091,7 +1213,7 @@ var ui = (() => {
                 h('div', { class: 'tzm-op-head' },
                     h('span', { class: 'tzm-time' }, new Date(op.wall).toLocaleTimeString()),
                     h('span', { class: 'tzm-name' }, op.name, op === cur ? h('span', { class: 'tzm-live' }, ' 记录中…') : null),
-                    h('span', { class: 'tzm-tag ' + (op.frameMs < 50 && v.head !== '不卡' ? 'busy' : v.level) }, v.head)),
+                    h('span', { class: 'tzm-tag ' + v.level }, v.head)),
                 top && v.level !== 'ok' ? h('div', { class: 'tzm-op-sub' }, '主要是：' + nameOf(top.k)) : null);
             return openId === op.id ? [row, opView(op)] : [row];
         }).flat();
@@ -1105,8 +1227,8 @@ var ui = (() => {
             root.querySelectorAll('.tzm-tab').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
             body.replaceChildren();
             if (tab === 'ops') {
-                const list = ops.filter(o => o.kind !== '后台' && (o === cur || o.frameMs >= 50 || totalCb(o) >= 50 || o.kind === '手动')).slice().reverse();
-                body.append(h('p', { class: 'tzm-hint' }, '你的每个操作记一笔。只列出有点卡的；点开看是谁的锅。'),
+                const list = ops.filter(o => o.kind !== '后台' && (o === cur || worth(o) || o.kind === '手动')).slice().reverse();
+                body.append(prevBanner() || '', h('p', { class: 'tzm-hint' }, '你的每个操作记一笔。只列出有点卡的；点开看是谁的锅。'),
                     ...renderOps(list, '还没有卡的操作。去做一遍让你觉得卡的事（换主题、换字体、开聊天……），再回来看。'));
             } else if (tab === 'idle') {
                 body.append(h('p', { class: 'tzm-hint' }, '你什么都没做的时候，谁还在占着页面。每 30 秒记一笔，风扇狂转时看这里。'));
@@ -1132,12 +1254,13 @@ var ui = (() => {
             } else {
                 body.append(h('div', { class: 'tzm-help' },
                     h('h4', {}, '小徽章'),
-                    h('p', {}, '😺 顺：最近 5 秒页面一直能及时响应。'),
-                    h('p', {}, '😾 卡 0.4 秒：最近 5 秒里，页面有 0.4 秒忙得没法响应你（点了没反应、滚动掉帧）。'),
-                    h('p', {}, '🙀 卡 2.3 秒：很卡了。点开看是谁。'),
+                    h('p', {}, '😺 顺：最近 5 秒没有超过 0.2 秒的卡顿（更短的人基本感觉不到）。'),
+                    h('p', {}, '😾 卡了 0.6 秒：最近 5 秒里有一下，你点了要等 0.6 秒才有反应。'),
+                    h('p', {}, '🙀 卡了 2.3 秒：很卡了。点开看是谁。'),
+                    h('p', {}, '酒馆切到后台时不计（浏览器会故意放慢后台页面，那时的数字没有意义）。'),
                     h('p', {}, '按住徽章可以拖到别处，位置会记住。'),
                     h('h4', {}, '账本'),
-                    h('p', {}, '你每做一个操作（点按钮、切主题、开聊天、开始生成……）记一笔，安静下来就结账。「卡住 X 秒」是这一笔里页面没法响应的总时间。'),
+                    h('p', {}, '你每做一个操作（点按钮、切主题、开聊天、开始生成……）记一笔，安静下来就结账。「最长卡 X 秒」是这一笔里最久的那一下（点了要等多久才有反应）；点开还能看到明显卡了几下、合起来多少。'),
                     h('p', {}, '点开一笔：先看结论，再看「谁的锅」（排第一的最可疑，后面附了怎么确认），「发生了什么」是时间线。技术细节默认收起，那是给阿青看的。'),
                     h('h4', {}, '遇到卡'),
                     h('p', {}, '做一遍让你卡的事 → 点「复制报告」→ 粘给阿青。'),
@@ -1147,7 +1270,9 @@ var ui = (() => {
                     h('br'),
                     h('label', {}, h('input', { type: 'checkbox', checked: settings.wrapTimers, onchange: e => { settings.wrapTimers = e.target.checked; saveSettings(); } }), ' 统计定时器和动画循环（刷新后生效）'),
                     h('br'),
-                    btn('隐藏小徽章', () => { settings.widget = false; saveSettings(); toggle(false); root.hidden = true; toastr?.info?.('从扩展菜单（魔杖）里的「听诊喵」可以叫回来'); })));
+                    h('label', {}, h('input', { type: 'checkbox', checked: settings.qrButton, onchange: e => { settings.qrButton = e.target.checked; saveSettings(); mountQr(); } }), ' 在快捷栏（快捷回复那一排）放 🩺 开关'),
+                    h('br'),
+                    btn('收起小徽章', () => { toggleWidget(false); toastr?.info?.('点快捷栏的 🩺 或魔杖菜单里的「听诊喵」可以叫回来；收起时照样在后台记录'); })));
             }
         } finally { selfDepth--; }
     }
@@ -1183,7 +1308,13 @@ var ui = (() => {
     async function runProbe() {
         if (probeRunning) return;
         probeRunning = true; probeMsg = ''; render();
-        try { await cssProbe(m => { probeMsg = m; const sp = body.querySelector('.tzm-probebox > span.tzm-hint'); if (sp) sp.textContent = '　' + m; else render(); }); probeMsg = ''; }
+        try {
+            await cssProbe(m => { probeMsg = m; const sp = body.querySelector('.tzm-probebox > span.tzm-hint'); if (sp) sp.textContent = '　' + m; else render(); });
+            probeMsg = '';
+            if (lastProbe && lastProbe.restoreOk === false) toastr?.warning?.('查完后样式和之前不完全一样，刷新一下酒馆就好');
+            const path = await saveToServer(fullReport(), 'css').catch(() => null);
+            if (path) probeMsg = '结果已自动存到酒馆文件夹：' + path;
+        }
         catch (e) { probeMsg = '没查成：' + (e?.message || e); console.error('[听诊喵] 查 CSS 失败', e); }
         finally { probeRunning = false; render(); }
     }
@@ -1192,9 +1323,34 @@ var ui = (() => {
         const fallback = () => { const ta = h('textarea'); ta.value = text; document.body.append(ta); ta.select(); document.execCommand('copy'); ta.remove(); done(); };
         if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).then(done, fallback); else fallback();
     }
-    function copyReport() {
-        const list = ops.filter(o => o.frameMs >= 50 || totalCb(o) >= 50).sort((a, b) => (b.frameMs + totalCb(b)) - (a.frameMs + totalCb(a))).slice(0, 12);
-        copy(reportMarkdown(list, checkup()));
+    function fullReport() {
+        const list = ops.filter(worth).sort((a, b) => b.longest - a.longest || b.blockMs - a.blockMs).slice(0, 12);
+        return reportMarkdown(list, checkup());
+    }
+    function copyReport() { copy(fullReport()); }
+    async function saveReport(text, tag) {
+        try { const path = await saveToServer(text, tag); toastr?.success?.('已存到酒馆文件夹：' + path + '\n跟阿青说一声就行'); return path; }
+        catch (e) { toastr?.error?.('没存成：' + (e?.message || e) + '。可以改用「复制报告」'); console.error('[听诊喵] 存报告失败', e); }
+    }
+    function prevMarkdown(st) {
+        const hb = st.hb || {};
+        const L = [`# 听诊喵·上次（刷新前）的记录`, st.crashed
+            ? `> ⚠️ 上次页面是**意外中断**的：最后一次心跳 ${hb.t ? new Date(hb.t).toLocaleString() : '?'}，当时${hb.vis === 'hidden' ? '酒馆在后台' : '酒馆在前台'}，脚本内存 ${hb.heap ?? '?'} MB，页面元素 ${hb.nodes || '?'} 个，打开着：${(hb.open || []).map(id => DRAWER_ZH[id] || id).join('、') || '无'}，正在：${hb.op || '无'}`
+            : '> 上次是正常离开的。', ''];
+        for (const x of st.log || []) L.push(x.md, '');
+        return L.join('\n');
+    }
+    function prevBanner() {
+        const st = blackbox.stored;
+        if (!st?.log?.length && !blackbox.crashed) return null;
+        const hb = blackbox.prev || {};
+        const box = h('div', { class: 'tzm-prev ' + (blackbox.crashed ? 'bad' : '') });
+        if (blackbox.crashed) box.append(h('p', {}, h('b', {}, '⚠️ 上次页面是意外中断的'), `（最后记录 ${hb.t ? new Date(hb.t).toLocaleTimeString() : '?'}${hb.vis === 'hidden' ? '，当时酒馆在后台' : ''}${hb.heap ? `，内存 ${hb.heap} MB` : ''}${hb.nodes ? `，页面 ${hb.nodes} 个元素` : ''}${hb.open?.length ? '，开着' + hb.open.map(id => DRAWER_ZH[id] || id).join('、') : ''}）。`),
+            h('p', { class: 'tzm-hint' }, '手机内存不够时，系统会直接把页面杀掉重新加载，看起来就像「世界书掉回了聊天页」。'));
+        if (st?.log?.length) box.append(h('p', { class: 'tzm-hint' }, `刷新前留下了 ${st.log.length} 笔卡顿记录。`));
+        box.append(h('div', { class: 'tzm-actions' }, btn('复制上次的记录', () => copy(prevMarkdown(st || { crashed: blackbox.crashed, hb, log: [] }))),
+            btn('存到电脑', () => saveReport(prevMarkdown(st || { crashed: blackbox.crashed, hb, log: [] }), 'last'))));
+        return box;
     }
     // 徽章：最近 5 秒里卡住的时间
     const cbHist = [];
@@ -1202,23 +1358,44 @@ var ui = (() => {
     function tick() {
         const t = now();
         while (recentFrames.length && recentFrames[0][0] < t - 5000) recentFrames.shift();
-        const frameMs = recentFrames.reduce((s, f) => s + f[1], 0);
-        cbHist.push(live.cbMs - lastCb); lastCb = live.cbMs;
-        if (cbHist.length > 5) cbHist.shift();
-        const cbMs = cbHist.reduce((s, x) => s + x, 0);
-        const stuck = Math.min(5000, Math.max(frameMs, cbMs));
+        // 只看「最长的一下」：零碎的小卡顿加起来再多也感觉不到，感觉得到的是某一下点了没反应
+        const worst = recentFrames.reduce((m, f) => Math.max(m, f[1]), 0);
         if (!pill) return;
         const [face, text, lv] = !settings.recording ? ['💤', '暂停', 'off']
-            : stuck < 150 ? ['😺', '顺', 'ok'] : stuck < 1000 ? ['😾', '卡 ' + fmtS(stuck), 'warn'] : ['🙀', '卡 ' + fmtS(stuck), 'bad'];
+            : worst < FELT_MS ? ['😺', '顺', 'ok'] : worst < 1000 ? ['😾', '卡了 ' + fmtS(worst), 'warn'] : ['🙀', '卡了 ' + fmtS(worst), 'bad'];
         pill.querySelector('.tzm-face').textContent = face;
         pill.querySelector('.tzm-load').textContent = text;
         pill.dataset.lv = lv;
-        pill.title = `听诊喵｜最近 5 秒里，页面有 ${fmtS(stuck)} 忙得没法响应你。按住拖动，点一下看账本`;
+        pill.title = worst < FELT_MS ? '听诊喵｜最近 5 秒很顺。按住拖动，点一下看账本' : `听诊喵｜最近 5 秒里有一下卡了 ${fmtS(worst)}（点了没反应那么久）。按住拖动，点一下看账本`;
     }
     return { build, dirty, toggle, tick, render, setVisible(v) { if (root) { root.hidden = !v; if (v) placePill(); } } };
 })();
 
 // ════════════════ 12. 启动 ════════════════
+// 显示 / 隐藏小徽章（隐藏时照样在后台记录）
+function toggleWidget(v = !settings.widget) {
+    settings.widget = v; saveSettings();
+    ui.setVisible(v);
+    if (!v) ui.toggle(false);
+    syncToggleText();
+}
+function syncToggleText() {
+    const t = document.querySelector('#tzm-menu .tzm-menu-text');
+    if (t) t.textContent = settings.widget ? '听诊喵：收起小徽章' : '听诊喵：显示小徽章';
+    const q = document.getElementById('tzm-qr');
+    if (q) { q.classList.toggle('tzm-on', settings.widget); q.title = settings.widget ? '听诊喵：收起小徽章（后台照样记录）' : '听诊喵：显示小徽章'; }
+}
+// 快捷栏（快捷回复那一排）里放一个开关；快捷回复重画时会被冲掉，心跳里补回来
+function mountQr() {
+    const bar = document.getElementById('qr--bar');
+    if (!settings.qrButton) { document.getElementById('tzm-qr')?.remove(); return; }
+    if (!bar || document.getElementById('tzm-qr')) return;
+    const b = document.createElement('div');
+    b.id = 'tzm-qr'; b.className = 'qr--button menu_button interactable'; b.tabIndex = 0; b.textContent = '🩺';
+    b.addEventListener('click', e => { e.stopPropagation(); toggleWidget(); });
+    bar.append(b);
+    syncToggleText();
+}
 openOp('页面启动（从听诊喵加载起）', '酒馆').hold = true;
 function boot() {
     selfDepth++;
@@ -1227,15 +1404,26 @@ function boot() {
         if (ctx) hookEventSource(ctx);
         ui.build();
         ORIG.setInterval(ui.tick, 1000);
-        // 扩展菜单入口
+        watchDrawers();
+        let beatN = 0;
+        blackbox.write(false);
+        ORIG.setInterval(() => {
+            blackbox.write(false);
+            if (cur && cur.longest >= 500) blackbox.keep(cur); // 大账在进行中也存，崩在半路也留得下
+            mountQr();
+            if (beatN++ < 10) watchDrawers(); // 启动后头 30 秒里补挂后来才出现的面板
+        }, 3000);
+        // 扩展菜单（魔杖）里的开关
         const menu = document.getElementById('extensionsMenu');
         if (menu && !document.getElementById('tzm-menu')) {
             const item = document.createElement('div');
             item.id = 'tzm-menu'; item.className = 'list-group-item flex-container flexGap5 interactable'; item.tabIndex = 0;
-            item.innerHTML = '<span>🩺</span><span>听诊喵</span>';
-            item.addEventListener('click', () => { settings.widget = true; saveSettings(); ui.setVisible(true); ui.toggle(true); });
+            item.innerHTML = '<span>🩺</span><span class="tzm-menu-text"></span>';
+            item.addEventListener('click', () => toggleWidget());
             menu.append(item);
         }
+        syncToggleText();
+        mountQr();
         ctx?.eventSource?.once?.(ctx.eventTypes?.APP_READY || 'app_ready', () => {
             ORIG.setTimeout(() => { if (cur?.name.startsWith('页面启动')) { cur.hold = false; cur.last = now(); } }, 1500);
         });
