@@ -1,0 +1,12 @@
+{
+    "display_name": "听诊喵 · 酒馆性能诊断",
+    "loading_order": -1000,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "KKM",
+    "version": "0.2.0",
+    "homePage": "",
+    "auto_update": false
+}

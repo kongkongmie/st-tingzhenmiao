@@ -1,0 +1,128 @@
+/* 听诊喵：用酒馆主题变量，跟着任何主题走 */
+#tzm-root {
+  --tzm-bg: var(--SmartThemeBlurTintColor, #222);
+  --tzm-fg: var(--SmartThemeBodyColor, #ddd);
+  --tzm-line: var(--SmartThemeBorderColor, #8884);
+  --tzm-ok: #3f9d6b;
+  --tzm-warn: #d08a1a;
+  --tzm-bad: #d64a40;
+  font-family: var(--mainFontFamily, sans-serif);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--tzm-fg);
+}
+#tzm-root[hidden] { display: none; }
+
+/* ── 小徽章：可拖动 ── */
+.tzm-pill {
+  position: fixed;
+  z-index: 40001;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 10px 3px 6px;
+  border: 1px solid var(--tzm-line);
+  border-radius: 999px;
+  background: var(--tzm-bg);
+  box-shadow: 0 1px 4px #0003;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  opacity: 0.8;
+}
+.tzm-pill:hover, .tzm-pill:focus-visible { opacity: 1; }
+.tzm-pill.dragging { cursor: grabbing; opacity: 1; box-shadow: 0 4px 14px #0005; }
+.tzm-pill[data-lv="warn"] { opacity: 1; }
+.tzm-pill[data-lv="warn"] .tzm-load { color: var(--tzm-warn); font-weight: 600; }
+.tzm-pill[data-lv="bad"] { opacity: 1; border-color: var(--tzm-bad); }
+.tzm-pill[data-lv="bad"] .tzm-load { color: var(--tzm-bad); font-weight: 700; }
+.tzm-pill[data-lv="off"] { opacity: 0.55; }
+
+/* ── 面板：跟着徽章开，位置由脚本算 ── */
+.tzm-panel {
+  position: fixed;
+  z-index: 40000;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--tzm-line);
+  border-radius: 10px;
+  background: var(--tzm-bg);
+  box-shadow: 0 6px 24px #0005;
+  overflow: hidden;
+}
+.tzm-panel[hidden] { display: none; }
+.tzm-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  padding: 8px 10px;
+}
+.tzm-bar strong { font-size: 14px; }
+.tzm-state { font-size: 12px; opacity: 0.7; }
+.tzm-grow { flex: 1; }
+.tzm-btn, .tzm-tab {
+  padding: 3px 9px;
+  border: 1px solid var(--tzm-line);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.tzm-btn:hover, .tzm-tab:hover { background: #8882; }
+.tzm-btn.tzm-primary { border-color: var(--tzm-ok); color: var(--tzm-ok); font-weight: 600; }
+.tzm-tabs { display: flex; gap: 4px; padding: 0 10px; }
+.tzm-tab { border-radius: 6px 6px 0 0; border-block-end: 0; opacity: 0.65; }
+.tzm-tab.on { opacity: 1; background: #8882; font-weight: 600; }
+.tzm-body { flex: 1; min-block-size: 0; overflow-y: auto; padding: 8px 10px 12px; border-block-start: 1px solid var(--tzm-line); }
+.tzm-hint, .tzm-empty { margin: 2px 0 8px; font-size: 12px; opacity: 0.7; }
+
+/* ── 账本 ── */
+.tzm-op { padding: 7px 9px; margin-block: 5px; border: 1px solid var(--tzm-line); border-inline-start: 4px solid var(--tzm-ok); border-radius: 6px; cursor: pointer; }
+.tzm-op.warn { border-inline-start-color: var(--tzm-warn); }
+.tzm-op.bad { border-inline-start-color: var(--tzm-bad); }
+.tzm-op:hover, .tzm-op.open { background: #8881; }
+.tzm-op-head { display: flex; gap: 8px; align-items: baseline; }
+.tzm-time { opacity: 0.55; font-size: 11px; font-variant-numeric: tabular-nums; }
+.tzm-name { flex: 1; min-inline-size: 0; overflow-wrap: anywhere; font-weight: 600; }
+.tzm-live { font-weight: 400; font-size: 11px; color: var(--tzm-warn); }
+.tzm-tag { white-space: nowrap; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tzm-tag.ok { color: var(--tzm-ok); }
+.tzm-tag.warn { color: var(--tzm-warn); }
+.tzm-tag.bad { color: var(--tzm-bad); }
+.tzm-op-sub { margin-block-start: 2px; font-size: 12px; opacity: 0.8; overflow-wrap: anywhere; }
+
+.tzm-detail { margin: 0 0 12px 8px; padding: 4px 8px 8px 10px; border-inline-start: 2px solid var(--tzm-line); }
+.tzm-detail h4 { margin: 12px 0 4px; font-size: 13px; }
+.tzm-detail h5 { margin: 10px 0 4px; font-size: 12px; opacity: 0.8; }
+.tzm-verdict { margin: 6px 0; padding: 7px 10px; border-radius: 6px; background: #3f9d6b22; font-weight: 600; }
+.tzm-verdict.warn { background: #d08a1a22; }
+.tzm-verdict.bad { background: #d64a4022; }
+.tzm-culprit { margin-block: 6px 10px; }
+.tzm-culprit > p { margin: 2px 0 0; font-size: 12px; opacity: 0.85; }
+.tzm-culprit > .tzm-advice { opacity: 0.7; }
+.tzm-row { display: flex; gap: 8px; align-items: center; }
+.tzm-culprit > .tzm-row .tzm-who { font-weight: 600; }
+.tzm-row .tzm-who { flex: 0 1 50%; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tzm-barw { flex: 1; block-size: 6px; border-radius: 3px; background: #8883; overflow: hidden; }
+.tzm-barw > i { display: block; block-size: 100%; background: var(--tzm-warn); }
+.tzm-row .tzm-ms { white-space: nowrap; font-size: 12px; font-variant-numeric: tabular-nums; }
+.tzm-notes { font-size: 12px; }
+.tzm-t { opacity: 0.55; font-variant-numeric: tabular-nums; }
+.tzm-tech { margin-block-start: 12px; font-size: 12px; }
+.tzm-tech > summary { cursor: pointer; opacity: 0.7; }
+.tzm-tech > p { opacity: 0.8; }
+.tzm-table { inline-size: 100%; border-collapse: collapse; font-size: 11px; }
+.tzm-table :is(th, td) { padding: 2px 4px; border-block-end: 1px solid var(--tzm-line); text-align: start; vertical-align: top; overflow-wrap: anywhere; }
+.tzm-table td:nth-child(n + 3) { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tzm-actions { margin-block-start: 8px; }
+.tzm-body ul { margin: 4px 0; padding-inline-start: 1.3em; }
+.tzm-body li { margin-block: 2px; overflow-wrap: anywhere; }
+.tzm-check .tzm-tip { font-size: 12px; opacity: 0.65; }
+.tzm-help h4 { margin: 12px 0 2px; font-size: 13px; }
+.tzm-help p { margin: 3px 0; }
+.tzm-tag.busy { opacity: 0.7; }
