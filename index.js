@@ -9,7 +9,7 @@
 const SELF_DIR = '/third-party/st-tingzhenmiao/';
 const now = () => performance.now();
 const SETTINGS_KEY = 'tzm:settings';
-const DEFAULTS = { recording: true, widget: true, wrapTimers: true, wrapListeners: true, opGap: 1500, pos: null, qrButton: true };
+const DEFAULTS = { on: true, recording: true, widget: true, wrapTimers: true, wrapListeners: true, opGap: 1500, pos: null, qrButton: true };
 const settings = (() => {
     try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') }; } catch { return { ...DEFAULTS }; }
 })();
@@ -232,6 +232,7 @@ function addFrame(op, start, dur, block) {
 }
 if (loafSupported) {
     new PerformanceObserver(list => {
+        if (!settings.on) return;
         for (const f of list.getEntries()) {
             if (!countable(f.startTime)) continue;
             const end = f.startTime + f.duration;
@@ -272,6 +273,7 @@ if (loafSupported) {
     }).observe({ type: 'long-animation-frame', buffered: true });
 } else if (PerformanceObserver.supportedEntryTypes?.includes('longtask')) {
     new PerformanceObserver(list => {
+        if (!settings.on) return;
         for (const e of list.getEntries()) {
             if (!countable(e.startTime)) continue;
             const op = bucket();
@@ -290,6 +292,7 @@ const HOT_EVENTS = new Set(['scroll', 'wheel', 'mousemove', 'pointermove', 'touc
     'message', 'click', 'pointerdown', 'mousedown', 'focusin', 'focusout', 'selectionchange', 'transitionend', 'animationend']);
 
 function instrument(win, fixedOwner) {
+    if (!settings.on) return; // 总开关关着：一点都不碰页面（打开时再补）
     try { if (!win || win.MutationObserver?.__tzm) return; } catch { return; }
     const who = () => fixedOwner || ownerFromStack();
 
@@ -433,6 +436,7 @@ function watchFrame(el) {
     el.addEventListener('load', hook);
 }
 new ORIG.MutationObserver(recs => {
+    if (!settings.on) return;
     for (const r of recs) for (const n of r.addedNodes) {
         if (n.nodeType !== 1) continue;
         if (cur && !probing) cur.added += 1 + (n.getElementsByTagName?.('*').length || 0);
@@ -924,7 +928,7 @@ var blackbox = (() => {
     return { crashed, prev, stored, write, keep, heap };
 })();
 addEventListener('pagehide', () => blackbox.write(true));
-document.addEventListener('visibilitychange', () => blackbox.write(document.visibilityState === 'hidden'));
+document.addEventListener('visibilitychange', () => { if (settings.on) blackbox.write(document.visibilityState === 'hidden'); });
 
 // 面板被关上时记下原因：酒馆的规则是「按到打开的面板外面就关」
 const DRAWER_ZH = { WorldInfo: '世界书', 'right-nav-panel': '角色卡面板', 'left-nav-panel': 'AI 配置面板', 'user-settings-block': '用户设置', rm_extensions_block: '扩展面板', PersonaManagement: '用户身份', Backgrounds: '背景', AdvancedFormatting: '高级格式', 'rm_api_block': 'API 连接' };
@@ -1186,7 +1190,7 @@ var ui = (() => {
         // 酒馆在 <html> 上听 touchstart / mousedown：按到打开的面板外面就把面板关掉。按听诊喵不该关你的世界书
         for (const t of ['mousedown', 'touchstart']) root.addEventListener(t, e => e.stopPropagation(), { passive: true });
         document.body.append(root);
-        root.hidden = !settings.widget;
+        root.hidden = !settings.widget || !settings.on;
         makeDraggable();
         placePill();
     }
@@ -1387,6 +1391,7 @@ var ui = (() => {
     const cbHist = [];
     let lastCb = 0;
     function tick() {
+        if (!settings.on) return;
         const t = now();
         while (recentFrames.length && recentFrames[0][0] < t - 5000) recentFrames.shift();
         // 只看「最长的一下」：零碎的小卡顿加起来再多也感觉不到，感觉得到的是某一下点了没反应
@@ -1403,31 +1408,60 @@ var ui = (() => {
 })();
 
 // ════════════════ 12. 启动 ════════════════
-// 显示 / 隐藏小徽章（隐藏时照样在后台记录）
+// 显示 / 隐藏小徽章（只藏徽章，照样记录；魔杖菜单里用）
 function toggleWidget(v = !settings.widget) {
+    if (v && !settings.on) return setOn(true);
     settings.widget = v; saveSettings();
     ui.setVisible(v);
     if (!v) ui.toggle(false);
     syncToggleText();
 }
+// 总开关（快捷栏 🩺）：关 = 不记录、不显示、不写心跳，下次刷新连插桩都不装；开 = 马上开始记
+function setOn(v = !settings.on) {
+    settings.on = v; settings.recording = v; settings.widget = v; saveSettings();
+    if (v) {
+        instrument(window, null);
+        document.querySelectorAll('iframe').forEach(el => { try { instrument(el.contentWindow, ownerFromFrame(el)); } catch {} });
+        blackbox.write(false);
+    } else {
+        closeOp();
+        blackbox.write(true); // 主动关的，下次别当成崩溃
+    }
+    ui.setVisible(v);
+    if (!v) ui.toggle(false);
+    ui.dirty();
+    syncToggleText();
+    try { window.toastr?.info?.(v ? '开始记录。刚打开时之前注册的定时器认不全，想看完整的就刷新一次。' : '已关闭：不记录、不显示。快捷栏 🩺 再点一下打开。', '听诊喵'); } catch {}
+}
 function syncToggleText() {
     const t = document.querySelector('#tzm-menu .tzm-menu-text');
-    if (t) t.textContent = settings.widget ? '听诊喵：收起小徽章' : '听诊喵：显示小徽章';
+    if (t) t.textContent = !settings.on ? '听诊喵：已关闭（点一下打开）' : settings.widget ? '听诊喵：收起小徽章' : '听诊喵：显示小徽章';
     const q = document.getElementById('tzm-qr');
-    if (q) { q.classList.toggle('tzm-on', settings.widget); q.title = settings.widget ? '听诊喵：收起小徽章（后台照样记录）' : '听诊喵：显示小徽章'; }
+    if (q) { q.classList.toggle('tzm-on', settings.on); q.title = settings.on ? '听诊喵：开着（点一下关掉，不记录也不显示）' : '听诊喵：关着（点一下打开）'; }
 }
-// 快捷栏（快捷回复那一排）里放一个开关；快捷回复重画时会被冲掉，心跳里补回来
+// 快捷栏里放总开关：并进 KKM 快捷栏那一排的末尾；没有 KKM 就放进快捷回复那一排。被重画冲掉时心跳补回来
+function qrHost() {
+    const kkm = document.getElementById('kkm-ih-bar');
+    if (kkm) return kkm;
+    const row = [...document.querySelectorAll('#qr--bar > .qr--buttons')].filter(x => x.getClientRects().length).pop();
+    return row || document.getElementById('qr--bar');
+}
 function mountQr() {
-    const bar = document.getElementById('qr--bar');
     if (!settings.qrButton) { document.getElementById('tzm-qr')?.remove(); return; }
-    if (!bar || document.getElementById('tzm-qr')) return;
-    const b = document.createElement('div');
-    b.id = 'tzm-qr'; b.className = 'qr--button menu_button interactable'; b.tabIndex = 0; b.textContent = '🩺';
-    b.addEventListener('click', e => { e.stopPropagation(); toggleWidget(); });
-    bar.append(b);
+    const host = qrHost();
+    if (!host) return;
+    let b = document.getElementById('tzm-qr');
+    if (b && b.parentElement === host && b === host.lastElementChild) return;
+    if (!b) {
+        b = document.createElement('div');
+        b.id = 'tzm-qr'; b.className = 'qr--button menu_button interactable kkm-ih-btn'; b.tabIndex = 0; b.textContent = '🩺';
+        b.addEventListener('mousedown', e => e.preventDefault()); // 不抢输入框焦点
+        b.addEventListener('click', e => { e.stopPropagation(); setOn(); });
+    }
+    host.append(b);
     syncToggleText();
 }
-openOp('页面启动（从听诊喵加载起）', '酒馆').hold = true;
+if (settings.on) openOp('页面启动（从听诊喵加载起）', '酒馆').hold = true;
 function boot() {
     selfDepth++;
     try {
@@ -1437,11 +1471,12 @@ function boot() {
         ORIG.setInterval(ui.tick, 1000);
         watchDrawers();
         let beatN = 0;
-        blackbox.write(false);
+        if (settings.on) blackbox.write(false);
         ORIG.setInterval(() => {
+            mountQr();
+            if (!settings.on) return;
             blackbox.write(false);
             if (cur && cur.longest >= 500) blackbox.keep(cur); // 大账在进行中也存，崩在半路也留得下
-            mountQr();
             if (beatN++ < 10) watchDrawers(); // 启动后头 30 秒里补挂后来才出现的面板
         }, 3000);
         // 扩展菜单（魔杖）里的开关

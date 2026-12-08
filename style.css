@@ -137,5 +137,7 @@
 .tzm-prev.bad { border-color: var(--tzm-bad); background: #d64a4014; }
 .tzm-prev p { margin: 2px 0; }
 /* 快捷栏开关：开着时亮，收起时淡 */
-#tzm-qr { opacity: 0.5; }
-#tzm-qr.tzm-on { opacity: 1; }
+/* 快捷栏里的总开关：关着时半透明、灰掉；KKM 快捷栏收起时也留着 */
+#tzm-qr { opacity: 0.45; filter: grayscale(1); }
+#tzm-qr.tzm-on { opacity: 1; filter: none; }
+#kkm-ih-bar.kkm-ih-collapsed #tzm-qr { display: inline-flex !important; }
