@@ -117,7 +117,7 @@ let cur = null;
 function newOp(name, kind) {
     return {
         id: ++opSeq, name, kind, t0: now(), wall: Date.now(), t1: 0, last: now(),
-        frames: 0, frameMs: 0, blockMs: 0, longest: 0,
+        frames: 0, frameMs: 0, blockMs: 0, longest: 0, added: 0, nodes: 0,
         lf: new Map(),     // 长帧内占用：归属 → ms
         cb: new Map(),     // 回调明细：归属|种类 → {n, ms, max}
         heavy: [],         // 最重的几段脚本
@@ -136,13 +136,16 @@ function openOp(name, kind = '操作') {
 function closeOp() {
     if (!cur) return;
     cur.t1 = cur.last > cur.t0 ? cur.last : now();
+    cur.nodes = document.getElementsByTagName('*').length;
+    if (cur.added >= 500) cur.notes.push({ t: cur.t1 - cur.t0, text: `这期间页面新增了 ${cur.added} 个元素（现在一共 ${cur.nodes} 个）。元素越多，每次重算排版越久` });
     // 后台账没东西就扔掉
     if (cur.kind === '后台' && cur.frameMs < 100 && totalCb(cur) < 100) ops.splice(ops.indexOf(cur), 1);
     cur = null;
     ui?.dirty();
 }
+let probing = false;
 function bucket() {
-    if (!settings.recording) return null;
+    if (!settings.recording || probing) return null;
     if (!cur) openOp('后台（没有操作时）', '后台');
     return cur;
 }
@@ -406,6 +409,7 @@ function watchFrame(el) {
 new ORIG.MutationObserver(recs => {
     for (const r of recs) for (const n of r.addedNodes) {
         if (n.nodeType !== 1) continue;
+        if (cur && !probing) cur.added += 1 + (n.getElementsByTagName?.('*').length || 0);
         if (n.tagName === 'IFRAME') watchFrame(n);
         else if (n.querySelector?.('iframe')) n.querySelectorAll('iframe').forEach(watchFrame);
         if (n.tagName === 'STYLE' || (n.tagName === 'LINK' && n.rel === 'stylesheet')) onCss(n, '新增');
@@ -438,6 +442,23 @@ new ORIG.MutationObserver(recs => {
     const names = [...new Set(recs.map(r => r.target === document.body ? 'body.' + r.attributeName : r.attributeName))];
     note('根元素样式变化：' + names.join('、') + '（会触发整页样式重算）');
 }).observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class', 'data-hm-scheme', 'data-hm-font-scope', 'data-bp-mode'] });
+
+// 窗口尺寸变了（手机弹出 / 收起键盘也算）→ 整页重新排版
+let lastResizeNote = 0;
+const onResize = () => {
+    lastCssChange = now();
+    if (now() - lastResizeNote < 1500) return;
+    lastResizeNote = now();
+    note(`窗口尺寸变了（${innerWidth}×${innerHeight}；手机弹出 / 收起键盘也算）→ 整页重新排版`);
+};
+selfDepth++;
+addEventListener('resize', onResize);
+window.visualViewport?.addEventListener('resize', onResize);
+document.addEventListener('focusin', e => {
+    const t = e.target;
+    if (settings.recording && /^(TEXTAREA|INPUT)$/.test(t.tagName) && !t.closest('#tzm-root')) note('光标进了输入框' + (matchMedia('(pointer: coarse)').matches ? '（手机会弹键盘）' : ''));
+}, true);
+selfDepth--;
 
 if (document.fonts) {
     let loading = 0;
@@ -538,8 +559,29 @@ function onStEvent(e) {
 // ════════════════ 7. 你的操作 → 开账 ════════════════
 function describe(el) {
     const t = el.closest('[id], [title], button, .menu_button, label, .list-group-item, a') || el;
-    const text = (t.getAttribute?.('title') || t.getAttribute?.('aria-label') || t.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 18);
-    return { id: t.id || '', text };
+    let text = (t.getAttribute?.('title') || t.getAttribute?.('aria-label') || '').trim();
+    if (!text && !/^(TEXTAREA|INPUT|SELECT)$/.test(t.tagName)) text = (t.textContent || '').trim();
+    if (!text && /^(TEXTAREA|INPUT)$/.test(t.tagName)) text = t.getAttribute('placeholder') || (t.labels?.[0]?.textContent || '').trim() || '输入框';
+    text = text.replace(/\s+/g, ' ').slice(0, 18);
+    // 带编号的 id（world_entry_content_57）对人没意义
+    const id = /_\d+$|\d{4,}/.test(t.id || '') ? '' : (t.id || '');
+    return { id, text };
+}
+// 世界书条目：「世界书·展开「标题」」
+function describeWorldEntry(el) {
+    const wi = el.closest?.('.world_entry');
+    if (!wi) return null;
+    const title = (wi.querySelector('textarea[name="comment"]')?.value || '').trim().replace(/\s+/g, ' ').slice(0, 16) || '无标题条目';
+    let act = '操作';
+    if (el.closest('.killSwitch')) act = '开关';
+    else if (el.closest('textarea[name="content"]')) act = '点进内容编辑';
+    else if (el.closest('textarea[name="comment"]')) act = '点进标题';
+    else if (el.closest('.delete_entry_button')) act = '删除';
+    else if (el.closest('.duplicate_entry_button')) act = '复制';
+    else if (el.closest('.move_entry_button')) act = '移动';
+    else if (el.closest('select, input')) act = '改设置';
+    else if (el.closest('.inline-drawer-toggle, .inline-drawer-header')) act = '展开 / 收起';
+    return `世界书·${act}「${title}」`;
 }
 const CLICK_NAMES = {
     send_but: '发送消息', mes_continue: '继续生成', mes_impersonate: '代入用户', mes_stop: '停止生成', option_regenerate: '重新生成',
@@ -551,6 +593,8 @@ document.addEventListener('click', e => {
     if (el.closest?.('.hm-font-popup [data-action="apply"]')) return openOp('应用字体');
     if (el.closest?.('.swipe_left, .swipe_right')) return openOp('切换回复（swipe）');
     if (el.closest?.('.drawer-toggle, .drawer-icon')) { const d = describe(el); return openOp('打开面板 ' + (d.text || d.id)); }
+    const wi = describeWorldEntry(el);
+    if (wi) return openOp(wi);
     const d = describe(el);
     openOp(CLICK_NAMES[d.id] || ('点击「' + (d.text || d.id || el.tagName.toLowerCase()) + '」'));
 }, true);
@@ -628,6 +672,157 @@ function sel(el) {
     return s + (c ? '.' + c : '');
 }
 
+// ════════════════ 8b. 查 CSS：在当前界面上，轮流关掉每份样式 / 主题的每一段，看整页重算快了多少 ════════════════
+// 三种探针都是真实场景会遇到的：
+//   换 class —— 任何元素换 class（展开条目、切状态）时浏览器要不要大面积重算
+//   改变量   —— 整页样式重算一次（切日夜、换主题变量）
+//   宽度变 1px —— 整页重新排版一次（手机弹键盘、拖窗口、容器查询全部重跑）
+let lastProbe = null;
+function splitCss(text) {
+    const blocks = []; let depth = 0, start = 0, inC = false, inS = null;
+    for (let i = 0; i < text.length; i++) {
+        const c = text[i], n = text[i + 1];
+        if (inC) { if (c === '*' && n === '/') { inC = false; i++; } continue; }
+        if (inS) { if (c === '\\') { i++; continue; } if (c === inS) inS = null; continue; }
+        if (c === '/' && n === '*') { inC = true; i++; continue; }
+        if (c === '"' || c === "'") { inS = c; continue; }
+        if (c === '{') depth++;
+        if (c === '}') { depth--; if (depth === 0) { blocks.push(text.slice(start, i + 1)); start = i + 1; } }
+    }
+    // 按段注释分组：/* 世界书条目 */ 这种
+    const groups = []; let g = null;
+    for (const b of blocks) {
+        const m = b.match(/^\s*\/\*\s*([^*\n]{1,40})/);
+        if (m || !g) { g = { name: m ? m[1].replace(/[：:。，,].*$/, '').trim() : '开头', css: '' }; groups.push(g); }
+        g.css += b;
+    }
+    return groups;
+}
+function sheetName(sheet) {
+    const own = sheet.ownerNode;
+    if (own?.id === 'custom-style') return '主题自定义 CSS（' + (window.SillyTavern?.getContext?.().powerUserSettings?.theme || '当前主题') + '）';
+    if (sheet.href) { const k = ownerFromUrl(sheet.href); return (k === 'st' ? '酒馆·' : label(k) + '·') + decodeURIComponent(sheet.href.split('/').pop().split('?')[0]); }
+    return own?.id ? '#' + own.id : (own?.dataset && Object.keys(own.dataset)[0] ? '内联样式·' + Object.keys(own.dataset)[0] : '内联 <style>');
+}
+async function cssProbe(onProgress) {
+    const root = document.documentElement, body = document.body;
+    const med = a => a.slice().sort((x, y) => x - y)[a.length >> 1];
+    const frame = () => new Promise(r => ORIG.setTimeout(r, 0));
+    const oldMargin = body.style.marginRight;
+    let flip = 0;
+    const once = () => {
+        flip++;
+        let t = now(); root.classList.toggle('tzm-probe'); void body.offsetHeight; const a = now() - t;
+        t = now(); root.style.setProperty('--tzm-probe', String(flip)); void body.offsetHeight; const b = now() - t;
+        t = now(); body.style.marginRight = flip % 2 ? '1px' : oldMargin; void body.offsetHeight; const c = now() - t;
+        return [a, b, c];
+    };
+    const measure = (n) => {
+        once(); once(); // 先热一下
+        const A = [], B = [], C = [];
+        for (let i = 0; i < n; i++) { const [a, b, c] = once(); A.push(a); B.push(b); C.push(c); }
+        const r = { cls: med(A), vars: med(B), layout: med(C) };
+        r.total = r.cls + r.vars + r.layout;
+        return r;
+    };
+    probing = true; selfDepth++;
+    const custom = document.getElementById('custom-style');
+    const customSheet = custom?.sheet;
+    const extra = new CSSStyleSheet();
+    const adopted = [...document.adoptedStyleSheets]; // 注意：原值是活数组，必须拷一份
+    const disabledBefore = new Map([...document.styleSheets].map(s => [s, s.disabled]));
+    let chatDisplay = null;
+    try {
+        onProgress?.('先量一下现在的样子…');
+        await frame();
+        const base = measure(3);
+        const runs = base.total > 600 ? 1 : base.total > 150 ? 2 : 3;
+        const chat = document.getElementById('chat');
+        const inChat = s => !!(chat && s.ownerNode && chat.contains(s.ownerNode));
+        const sheets = [...document.styleSheets].filter(s => { try { return !s.disabled && !inChat(s) && s.cssRules.length >= 20 && !(s.href || '').includes(SELF_DIR); } catch { return false; } });
+        const bySheet = [];
+        for (const [i, sh] of sheets.entries()) {
+            onProgress?.(`逐份关掉样式表 ${i + 1}/${sheets.length}…`);
+            await frame();
+            const b0 = measure(runs);
+            sh.disabled = true;
+            const m = measure(runs);
+            sh.disabled = false;
+            bySheet.push({ name: sheetName(sh), rules: sh.cssRules.length, saved: b0.total - m.total, m, b0 });
+        }
+        // 美化 UI：消息里的 <style>（正则美化 / 前端卡塞进来的）一起关；再把整个聊天区藏起来量一次
+        const mesSheets = [...document.styleSheets].filter(s => !s.disabled && inChat(s));
+        if (mesSheets.length) {
+            onProgress?.('关掉消息里的美化样式…'); await frame();
+            const b0 = measure(runs);
+            let rules = 0; for (const s of mesSheets) { try { rules += s.cssRules.length; } catch {} s.disabled = true; }
+            const m = measure(runs);
+            for (const s of mesSheets) s.disabled = false;
+            bySheet.push({ name: `消息里的美化样式（${mesSheets.length} 份）`, rules, saved: b0.total - m.total, m, b0 });
+        }
+        if (chat) {
+            onProgress?.('把聊天区藏起来量一次…'); await frame();
+            const b0 = measure(runs);
+            chatDisplay = chat.style.display; chat.style.display = 'none';
+            const m = measure(runs);
+            chat.style.display = chatDisplay; chatDisplay = null;
+            bySheet.push({ name: `整个聊天区（${chat.querySelectorAll('.mes').length} 条消息，含美化内容）`, els: chat.getElementsByTagName('*').length, saved: b0.total - m.total, m, b0 });
+        }
+        bySheet.sort((a, b) => b.saved - a.saved);
+        // 主题自定义 CSS：按段再细查
+        let bySection = [];
+        if (customSheet && custom.textContent.length > 2000) {
+            const groups = splitCss(custom.textContent);
+            // 太多段就先分成 ≤12 组，再展开最慢的那组
+            const chunk = (list, k) => { const size = Math.ceil(list.length / k); const out = []; for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size)); return out; };
+            const full = new CSSStyleSheet();
+            full.replaceSync(groups.map(g => g.css).join('\n'));
+            const without = async (skip, label, idx, total) => {
+                onProgress?.(`细查主题 CSS ${idx}/${total}…`);
+                await frame();
+                customSheet.disabled = true;
+                document.adoptedStyleSheets = [...adopted, full];
+                const b0 = measure(runs);
+                extra.replaceSync(groups.filter(g => !skip.includes(g)).map(g => g.css).join('\n'));
+                document.adoptedStyleSheets = [...adopted, extra];
+                const m = measure(runs);
+                return { name: label, saved: b0.total - m.total, m, b0, groups: skip };
+            };
+            const chunks = groups.length > 12 ? chunk(groups, 12) : groups.map(g => [g]);
+            const rough = [];
+            for (const [i, c] of chunks.entries()) rough.push(await without(c, c.map(g => g.name).join(' / '), i + 1, chunks.length));
+            rough.sort((a, b) => b.saved - a.saved);
+            bySection = rough;
+            const worst = rough[0];
+            if (worst && worst.groups.length > 1 && worst.saved > base.total * 0.15) {
+                const fine = [];
+                for (const [i, g] of worst.groups.entries()) fine.push(await without([g], g.name, i + 1, worst.groups.length));
+                fine.sort((a, b) => b.saved - a.saved);
+                bySection = [...fine.slice(0, 5), ...rough.slice(1)].sort((a, b) => b.saved - a.saved);
+            }
+        }
+        lastProbe = { at: new Date().toLocaleTimeString(), nodes: document.getElementsByTagName('*').length, base, bySheet, bySection };
+        return lastProbe;
+    } finally {
+        document.adoptedStyleSheets = adopted;
+        for (const [sh, d] of disabledBefore) { try { sh.disabled = d; } catch {} }
+        body.style.marginRight = oldMargin;
+        if (chatDisplay !== null) document.getElementById('chat').style.display = chatDisplay;
+        root.classList.remove('tzm-probe'); root.style.removeProperty('--tzm-probe');
+        selfDepth--; probing = false;
+    }
+}
+function probeMarkdown(p) {
+    if (!p) return '';
+    const L = ['## 查 CSS（' + p.at + '，页面元素 ' + p.nodes + ' 个）',
+        `现在整页重算一次：${fmt(p.base.total)}（换 class ${fmt(p.base.cls)}、改变量 ${fmt(p.base.vars)}、宽度变 1px ${fmt(p.base.layout)}）`];
+    const top = p.bySheet.filter(x => x.saved > 5).slice(0, 6);
+    if (top.length) { L.push('', '关掉哪份样式表能省多少：'); for (const x of top) L.push(`- ${x.name}（${x.els != null ? x.els + ' 个元素' : x.rules + ' 条规则'}）：省 ${fmt(x.saved)}`); }
+    const sec = p.bySection.filter(x => x.saved > 5).slice(0, 6);
+    if (sec.length) { L.push('', '主题 CSS 里去掉哪一段能省多少：'); for (const x of sec) L.push(`- 「${x.name}」：省 ${fmt(x.saved)}（换 class ${fmt(x.b0.cls - x.m.cls)} / 变量 ${fmt(x.b0.vars - x.m.vars)} / 排版 ${fmt(x.b0.layout - x.m.layout)}）`); }
+    return L.join('\n') + '\n';
+}
+
 // ════════════════ 9. 诊断：说人话 ════════════════
 function rowsLf(op) {
     const m = new Map();
@@ -689,7 +884,7 @@ function advice(c) {
     if (k.startsWith('tp:') || k.startsWith('core:')) return '想确认的话：在扩展里暂时停用它，再做一遍同样的操作，看还卡不卡。';
     if (k.startsWith('th:')) return '想确认的话：在酒馆助手里暂时关掉这个脚本，再做一遍对比。';
     if (k === 'thmsg') return '是消息里的美化 / 前端卡在跑。可以暂时关掉相关正则美化对比。';
-    if (k === 'browser:style' || k === 'browser:css') return '换成酒馆默认主题再做一遍，就知道是不是主题的锅。';
+    if (k === 'browser:style' || k === 'browser:css') return '停在这个界面，去「体检」点「查 CSS」，能查出是哪段样式拖慢的；或者换成酒馆默认主题再做一遍对比。';
     if (k === 'browser:font') return '换回默认字体再做一遍对比。';
     if (k === 'browser:other') return '看看下面还有没有「每隔几毫秒跑一次」的东西，它最可疑。';
     if (k.startsWith('early:') || k === 'st') return '这是酒馆本体或较早加载的代码，通常不是元凶；先看排在它后面的插件。';
@@ -747,6 +942,7 @@ function checkMarkdown(c) {
 function reportMarkdown(list, check) {
     const L = [`# 听诊喵报告 ${new Date().toLocaleString()}`, `浏览器：${navigator.userAgent}`, `能否点名到具体插件：${loafSupported ? '能' : '不能（这个浏览器只给卡顿时长）'}`, ''];
     if (check) L.push(checkMarkdown(check));
+    if (lastProbe) L.push(probeMarkdown(lastProbe));
     L.push('## 账本（最卡的在前）');
     for (const op of list) L.push('', opMarkdown(op));
     return L.join('\n');
@@ -920,6 +1116,7 @@ var ui = (() => {
                 if (obs.length) body.append(h('h4', {}, '一直开着的「盯页面」观察器'), h('p', { class: 'tzm-hint' }, '页面一变它们就会跑。流式输出时页面一直在变，它们越多越卡。'), h('ul', {}, obs.map(([k, n]) => h('li', {}, `${label(k)} × ${n}`))));
                 if (its.length) body.append(h('h4', {}, '一直在跑的循环定时器'), h('ul', {}, its.map(([k, n]) => h('li', {}, `${label(k)} × ${n}`))));
             } else if (tab === 'check') {
+                body.append(probeBox());
                 const c = lastCheck || (lastCheck = checkup());
                 const li = (k, v, tip) => h('li', {}, h('b', {}, k), '：', v, tip ? h('span', { class: 'tzm-tip' }, '　' + tip) : null);
                 body.append(h('p', { class: 'tzm-hint' }, `${c.at} 的快照。没有标准答案，主要用来前后对比（比如换主题前后各体检一次）。`, ' ', btn('重新体检', () => { lastCheck = checkup(); render(); })));
@@ -944,6 +1141,7 @@ var ui = (() => {
                     h('p', {}, '点开一笔：先看结论，再看「谁的锅」（排第一的最可疑，后面附了怎么确认），「发生了什么」是时间线。技术细节默认收起，那是给阿青看的。'),
                     h('h4', {}, '遇到卡'),
                     h('p', {}, '做一遍让你卡的事 → 点「复制报告」→ 粘给阿青。'),
+                    h('p', {}, '如果结论是「浏览器·样式重算与排版」：停在卡的那个界面，去「体检」点「查 CSS」。它会把主题、各插件的样式、消息里的美化样式、整个聊天区轮流临时关掉再量，告诉你关掉哪个省得最多。查完自动恢复原样，不会改你的设置。'),
                     h('h4', {}, '设置'),
                     h('label', {}, h('input', { type: 'checkbox', checked: settings.wrapListeners, onchange: e => { settings.wrapListeners = e.target.checked; saveSettings(); } }), ' 统计事件处理（刷新后生效）'),
                     h('br'),
@@ -952,6 +1150,42 @@ var ui = (() => {
                     btn('隐藏小徽章', () => { settings.widget = false; saveSettings(); toggle(false); root.hidden = true; toastr?.info?.('从扩展菜单（魔杖）里的「听诊喵」可以叫回来'); })));
             }
         } finally { selfDepth--; }
+    }
+    let probeRunning = false, probeMsg = '';
+    function probeBox() {
+        const box = h('div', { class: 'tzm-probebox' },
+            h('h4', {}, '🔍 查 CSS：是哪段样式拖慢的'),
+            h('p', { class: 'tzm-hint' }, '先停在让你卡的界面（比如世界书翻到那一页、把条目展开），再点。听诊喵会把样式一份份临时关掉再量，页面会闪几下。电脑上几十秒，手机上可能要几分钟，期间别操作。'),
+            btn(probeRunning ? '查着呢…' : (lastProbe ? '再查一次' : '查 CSS'), runProbe, 'tzm-primary'),
+            probeMsg ? h('span', { class: 'tzm-hint' }, '　' + probeMsg) : null);
+        const p = lastProbe;
+        if (p && !probeRunning) {
+            const theme = p.bySheet.find(x => x.name.startsWith('主题自定义'));
+            box.append(h('p', { class: 'tzm-verdict ' + (p.base.total > 500 ? 'bad' : p.base.total > 100 ? 'warn' : 'ok') },
+                `这个界面（${p.nodes} 个元素）整页重算一次要 ${fmt(p.base.total)}。` + (theme ? `关掉主题 CSS 后是 ${fmt(theme.m.total)}。` : '')));
+            const sheets = p.bySheet.filter(x => x.saved > Math.max(5, p.base.total * 0.05)).slice(0, 6);
+            if (sheets.length) {
+                box.append(h('h5', {}, '关掉哪份样式（或藏起聊天区）能省多少'));
+                for (const x of sheets) box.append(barRow(x.name, x.saved, Math.max(...sheets.map(y => y.saved))));
+            }
+            const sec = p.bySection.filter(x => x.saved > Math.max(5, p.base.total * 0.05)).slice(0, 6);
+            if (sec.length) {
+                box.append(h('h5', {}, '主题 CSS 里去掉哪一段能省多少'));
+                for (const x of sec) {
+                    const part = [['换 class 时', x.b0.cls - x.m.cls], ['改变量时', x.b0.vars - x.m.vars], ['排版时', x.b0.layout - x.m.layout]].sort((a, b) => b[1] - a[1])[0];
+                    box.append(h('div', { class: 'tzm-culprit' }, barRow('「' + x.name + '」', x.saved, Math.max(...sec.map(y => y.saved))), h('p', {}, `主要慢在${part[0]}`)));
+                }
+                box.append(h('p', { class: 'tzm-advice' }, '👉 把这个结果复制给阿青（「复制报告」会带上），就能对着那一段改。'));
+            } else if (theme && theme.saved < p.base.total * 0.2) box.append(h('p', { class: 'tzm-hint' }, '主题不是主因。'));
+        }
+        return box;
+    }
+    async function runProbe() {
+        if (probeRunning) return;
+        probeRunning = true; probeMsg = ''; render();
+        try { await cssProbe(m => { probeMsg = m; const sp = body.querySelector('.tzm-probebox > span.tzm-hint'); if (sp) sp.textContent = '　' + m; else render(); }); probeMsg = ''; }
+        catch (e) { probeMsg = '没查成：' + (e?.message || e); console.error('[听诊喵] 查 CSS 失败', e); }
+        finally { probeRunning = false; render(); }
     }
     function copy(text) {
         const done = () => toastr?.success?.('报告已复制，可以直接粘贴给阿青');
@@ -1011,4 +1245,4 @@ function boot() {
 if (document.body) boot(); else document.addEventListener('DOMContentLoaded', boot, { once: true });
 
 // 给控制台用：SillyTavern 开发者可以 window.__tingzhenmiao.report()
-window.__tingzhenmiao = { ops, checkup, report: () => reportMarkdown(ops.slice().reverse(), checkup()), settings, label };
+window.__tingzhenmiao = { ops, checkup, probe: cssProbe, get lastProbe() { return lastProbe; }, report: () => reportMarkdown(ops.slice().reverse(), checkup()), settings, label };

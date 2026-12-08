@@ -126,3 +126,6 @@
 .tzm-help h4 { margin: 12px 0 2px; font-size: 13px; }
 .tzm-help p { margin: 3px 0; }
 .tzm-tag.busy { opacity: 0.7; }
+.tzm-probebox { margin-block-end: 12px; padding: 8px 10px; border: 1px solid var(--tzm-line); border-radius: 8px; }
+.tzm-probebox h4 { margin: 0 0 4px; font-size: 13px; }
+.tzm-probebox h5 { margin: 10px 0 4px; font-size: 12px; opacity: 0.8; }
