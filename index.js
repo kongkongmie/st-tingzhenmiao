@@ -9,7 +9,7 @@
 const SELF_DIR = '/third-party/st-tingzhenmiao/';
 const now = () => performance.now();
 const SETTINGS_KEY = 'tzm:settings';
-const DEFAULTS = { on: true, recording: true, widget: true, wrapTimers: true, wrapListeners: true, opGap: 1500, pos: null, qrButton: true };
+const DEFAULTS = { on: true, recording: true, widget: true, wrapTimers: true, wrapListeners: true, opGap: 1500, pos: null };
 const settings = (() => {
     try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') }; } catch { return { ...DEFAULTS }; }
 })();
@@ -858,7 +858,7 @@ async function cssProbe(onProgress) {
         body.style.marginRight = oldMargin;
         if (chatDisplay !== null) document.getElementById('chat').style.display = chatDisplay;
         root.classList.remove('tzm-probe'); root.style.removeProperty('--tzm-probe');
-        // 咩咩遇到过查完掉背景：每份样式表再拨一下开关，主题 CSS 重新解析一遍，让浏览器从头算
+        // 遇到过查完掉背景：每份样式表再拨一下开关，主题 CSS 重新解析一遍，让浏览器从头算
         for (const [sh, d] of disabledBefore) { try { sh.disabled = !d; sh.disabled = d; } catch {} }
         if (custom?.isConnected) custom.textContent = custom.textContent;
         void document.body.offsetHeight;
@@ -1070,7 +1070,7 @@ function opMarkdown(op) {
         L.push('', '发生了什么：');
         for (const n of op.notes.slice(0, 30)) L.push(`- +${fmtS(n.t)} ${n.text}`);
     }
-    // 技术细节（给阿青）
+    // 技术细节（给帮忙看的人）
     const lf = rowsLf(op), cb = rowsCb(op).filter(r => r.ms >= 1);
     L.push('', `<details><summary>技术细节</summary>`, '',
         `长帧 ${op.frames} 个共 ${fmt(op.frameMs)}（最长 ${fmt(op.longest)}，阻塞 ${fmt(op.blockMs)}）；回调自身时间合计 ${fmt(totalCb(op))}`);
@@ -1175,8 +1175,8 @@ var ui = (() => {
             h('strong', {}, '听诊喵'),
             h('span', { class: 'tzm-state' }),
             h('span', { class: 'tzm-grow' }),
-            btn('复制报告', copyReport, 'tzm-primary', '把最卡的几次 + 体检结果复制下来，粘给阿青'),
-            btn('存到电脑', () => saveReport(fullReport(), 'report'), 'tzm-primary', '存进酒馆的数据文件夹，阿青能直接打开看，不用复制粘贴'),
+            btn('复制报告', copyReport, 'tzm-primary', '把最卡的几次 + 体检结果复制下来，粘给帮你看的人'),
+            btn('存到电脑', () => saveReport(fullReport(), 'report'), 'tzm-primary', '存进酒馆的数据文件夹，用文件发给别人看，不用复制粘贴'),
             btn('标记', () => { const n = prompt('给接下来要做的操作起个名字（比如「换字体」）：', ''); if (n) openOp(n, '手动'); }, '', '自动没认出你的操作时，手动开一笔账'),
             btn('清空', () => { ops.length = 0; cur = null; render(); }),
             btn('暂停', () => { settings.recording = !settings.recording; saveSettings(); if (!settings.recording) closeOp(); render(); }, 'tzm-rec'),
@@ -1225,7 +1225,7 @@ var ui = (() => {
             box.append(h('ul', { class: 'tzm-notes' }, op.notes.slice(0, 30).map(n => h('li', {}, h('span', { class: 'tzm-t' }, `+${fmtS(n.t)}`), ' ', n.text))));
         }
         const lf = rowsLf(op), cb = rowsCb(op).filter(r => r.ms >= 1).slice(0, 15);
-        const det = h('details', { class: 'tzm-tech' }, h('summary', {}, '技术细节（给阿青看的）'));
+        const det = h('details', { class: 'tzm-tech' }, h('summary', {}, '技术细节（给帮忙看的人）'));
         det.append(h('p', {}, `卡住的瞬间（超过 50 毫秒的帧）${op.frames} 个，共 ${fmt(op.frameMs)}，最长一个 ${fmt(op.longest)}；各种回调自身时间合计 ${fmt(totalCb(op))}。两边统计方式不同，有重叠，别相加。`));
         if (lf.length) { const mx = lf[0].total; det.append(h('h5', {}, '卡住的瞬间里，时间花在'), lf.slice(0, 10).map(r => barRow(label(r.k) + (r.forced > 1 ? `（含强制排版 ${fmt(r.forced)}）` : ''), r.total, mx))); }
         if (cb.length) {
@@ -1296,18 +1296,16 @@ var ui = (() => {
                     h('p', {}, '按住徽章可以拖到别处，位置会记住。'),
                     h('h4', {}, '账本'),
                     h('p', {}, '你每做一个操作（点按钮、切主题、开聊天、开始生成……）记一笔，安静下来就结账。「最长卡 X 秒」是这一笔里最久的那一下（点了要等多久才有反应）；点开还能看到明显卡了几下、合起来多少。'),
-                    h('p', {}, '点开一笔：先看结论，再看「谁的锅」（排第一的最可疑，后面附了怎么确认），「发生了什么」是时间线。技术细节默认收起，那是给阿青看的。'),
+                    h('p', {}, '点开一笔：先看结论，再看「谁的锅」（排第一的最可疑，后面附了怎么确认），「发生了什么」是时间线。技术细节默认收起，那是给帮你排查的人看的。'),
                     h('h4', {}, '遇到卡'),
-                    h('p', {}, '做一遍让你卡的事 → 点「复制报告」→ 粘给阿青。'),
+                    h('p', {}, '做一遍让你卡的事 → 点「复制报告」→ 粘给帮你看的人（或 AI）。'),
                     h('p', {}, '如果结论是「浏览器·样式重算与排版」：停在卡的那个界面，去「体检」点「查 CSS」。它会把主题、各插件的样式、消息里的美化样式、整个聊天区轮流临时关掉再量，告诉你关掉哪个省得最多。查完自动恢复原样，不会改你的设置。'),
                     h('h4', {}, '设置'),
                     h('label', {}, h('input', { type: 'checkbox', checked: settings.wrapListeners, onchange: e => { settings.wrapListeners = e.target.checked; saveSettings(); } }), ' 统计事件处理（刷新后生效）'),
                     h('br'),
                     h('label', {}, h('input', { type: 'checkbox', checked: settings.wrapTimers, onchange: e => { settings.wrapTimers = e.target.checked; saveSettings(); } }), ' 统计定时器和动画循环（刷新后生效）'),
                     h('br'),
-                    h('label', {}, h('input', { type: 'checkbox', checked: settings.qrButton, onchange: e => { settings.qrButton = e.target.checked; saveSettings(); mountQr(); } }), ' 在快捷栏（快捷回复那一排）放 🩺 开关'),
-                    h('br'),
-                    btn('收起小徽章', () => { toggleWidget(false); toastr?.info?.('点快捷栏的 🩺 或魔杖菜单里的「听诊喵」可以叫回来；收起时照样在后台记录'); })));
+                    btn('收起小徽章', () => { toggleWidget(false); toastr?.info?.('输入框左边魔杖菜单里的「听诊喵」可以叫回来；收起时照样在后台记录'); })));
             }
         } finally { selfDepth--; }
     }
@@ -1335,7 +1333,7 @@ var ui = (() => {
                     const part = [['换 class 时', x.b0.cls - x.m.cls], ['改变量时', x.b0.vars - x.m.vars], ['排版时', x.b0.layout - x.m.layout]].sort((a, b) => b[1] - a[1])[0];
                     box.append(h('div', { class: 'tzm-culprit' }, barRow('「' + x.name + '」', x.saved, Math.max(...sec.map(y => y.saved))), h('p', {}, `主要慢在${part[0]}`)));
                 }
-                box.append(h('p', { class: 'tzm-advice' }, '👉 把这个结果复制给阿青（「复制报告」会带上），就能对着那一段改。'));
+                box.append(h('p', { class: 'tzm-advice' }, '👉 把这个结果复制给帮你看的人（「复制报告」会带上），就能对着那一段改。'));
             } else if (theme && theme.saved < p.base.total * 0.2) box.append(h('p', { class: 'tzm-hint' }, '主题不是主因。'));
         }
         return box;
@@ -1354,7 +1352,7 @@ var ui = (() => {
         finally { probeRunning = false; render(); }
     }
     function copy(text) {
-        const done = () => toastr?.success?.('报告已复制，可以直接粘贴给阿青');
+        const done = () => toastr?.success?.('报告已复制，可以直接粘贴给帮你看的人');
         const fallback = () => { const ta = h('textarea'); ta.value = text; document.body.append(ta); ta.select(); document.execCommand('copy'); ta.remove(); done(); };
         if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).then(done, fallback); else fallback();
     }
@@ -1364,7 +1362,7 @@ var ui = (() => {
     }
     function copyReport() { copy(fullReport()); }
     async function saveReport(text, tag) {
-        try { const path = await saveToServer(text, tag); toastr?.success?.('已存到酒馆文件夹：' + path + '\n跟阿青说一声就行'); return path; }
+        try { const path = await saveToServer(text, tag); toastr?.success?.('已存到酒馆文件夹：' + path + ''); return path; }
         catch (e) { toastr?.error?.('没存成：' + (e?.message || e) + '。可以改用「复制报告」'); console.error('[听诊喵] 存报告失败', e); }
     }
     function prevMarkdown(st) {
@@ -1416,7 +1414,7 @@ function toggleWidget(v = !settings.widget) {
     if (!v) ui.toggle(false);
     syncToggleText();
 }
-// 总开关（快捷栏 🩺）：关 = 不记录、不显示、不写心跳，下次刷新连插桩都不装；开 = 马上开始记
+// 总开关（魔杖菜单「听诊喵」）：关 = 不记录、不显示、不写心跳，下次刷新连插桩都不装；开 = 马上开始记
 function setOn(v = !settings.on) {
     settings.on = v; settings.recording = v; settings.widget = v; saveSettings();
     if (v) {
@@ -1431,35 +1429,19 @@ function setOn(v = !settings.on) {
     if (!v) ui.toggle(false);
     ui.dirty();
     syncToggleText();
-    try { window.toastr?.info?.(v ? '开始记录。刚打开时之前注册的定时器认不全，想看完整的就刷新一次。' : '已关闭：不记录、不显示。快捷栏 🩺 再点一下打开。', '听诊喵'); } catch {}
+    try { window.toastr?.info?.(v ? '开始记录。刚打开时之前注册的定时器认不全，想看完整的就刷新一次。' : '已关闭：不记录、不显示。魔杖菜单里点「听诊喵」再打开。', '听诊喵'); } catch {}
 }
 function syncToggleText() {
     const t = document.querySelector('#tzm-menu .tzm-menu-text');
-    if (t) t.textContent = !settings.on ? '听诊喵：已关闭（点一下打开）' : settings.widget ? '听诊喵：收起小徽章' : '听诊喵：显示小徽章';
-    const q = document.getElementById('tzm-qr');
-    if (q) { q.classList.toggle('tzm-on', settings.on); q.title = settings.on ? '听诊喵：开着（点一下关掉，不记录也不显示）' : '听诊喵：关着（点一下打开）'; }
+    if (t) t.textContent = !settings.on ? '听诊喵：已关闭（点一下打开）' : settings.widget ? '听诊喵：开着（点一下关掉）' : '听诊喵：显示小徽章';
+    const m = document.getElementById('tzm-menu');
+    if (m) m.classList.toggle('tzm-on', settings.on);
 }
-// 快捷栏里放总开关：并进 KKM 快捷栏那一排的末尾；没有 KKM 就放进快捷回复那一排。被重画冲掉时心跳补回来
-function qrHost() {
-    const kkm = document.getElementById('kkm-ih-bar');
-    if (kkm) return kkm;
-    const row = [...document.querySelectorAll('#qr--bar > .qr--buttons')].filter(x => x.getClientRects().length).pop();
-    return row || document.getElementById('qr--bar');
-}
-function mountQr() {
-    if (!settings.qrButton) { document.getElementById('tzm-qr')?.remove(); return; }
-    const host = qrHost();
-    if (!host) return;
-    let b = document.getElementById('tzm-qr');
-    if (b && b.parentElement === host && b === host.lastElementChild) return;
-    if (!b) {
-        b = document.createElement('div');
-        b.id = 'tzm-qr'; b.className = 'qr--button menu_button interactable kkm-ih-btn'; b.tabIndex = 0; b.textContent = '🩺';
-        b.addEventListener('mousedown', e => e.preventDefault()); // 不抢输入框焦点
-        b.addEventListener('click', e => { e.stopPropagation(); setOn(); });
-    }
-    host.append(b);
-    syncToggleText();
+// 魔杖菜单项：关着 → 打开；开着但徽章收起了 → 叫回徽章；开着 → 关掉（不记录、不显示、刷新后不插桩）
+function menuClick() {
+    if (!settings.on) setOn(true);
+    else if (!settings.widget) toggleWidget(true);
+    else setOn(false);
 }
 if (settings.on) openOp('页面启动（从听诊喵加载起）', '酒馆').hold = true;
 function boot() {
@@ -1473,7 +1455,6 @@ function boot() {
         let beatN = 0;
         if (settings.on) blackbox.write(false);
         ORIG.setInterval(() => {
-            mountQr();
             if (!settings.on) return;
             blackbox.write(false);
             if (cur && cur.longest >= 500) blackbox.keep(cur); // 大账在进行中也存，崩在半路也留得下
@@ -1485,11 +1466,11 @@ function boot() {
             const item = document.createElement('div');
             item.id = 'tzm-menu'; item.className = 'list-group-item flex-container flexGap5 interactable'; item.tabIndex = 0;
             item.innerHTML = '<span>🩺</span><span class="tzm-menu-text"></span>';
-            item.addEventListener('click', () => toggleWidget());
+            item.addEventListener('click', menuClick);
             menu.append(item);
         }
         syncToggleText();
-        mountQr();
+        document.getElementById('tzm-qr')?.remove(); // 旧版放在快捷栏的 🩺，不再用
         ctx?.eventSource?.once?.(ctx.eventTypes?.APP_READY || 'app_ready', () => {
             ORIG.setTimeout(() => { if (cur?.name.startsWith('页面启动')) { cur.hold = false; cur.last = now(); } }, 1500);
         });
