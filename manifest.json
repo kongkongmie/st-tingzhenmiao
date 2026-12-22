@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "KKM",
-    "version": "0.4.3",
-    "homePage": "",
+    "version": "0.5.0",
+    "homePage": "https://github.com/kongkongmie/st-tingzhenmiao",
     "auto_update": false
 }

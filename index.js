@@ -22,7 +22,15 @@ const ORIG = {
     clearInterval: window.clearInterval.bind(window),
     rAF: window.requestAnimationFrame.bind(window),
 };
+let hiddenNow = document.visibilityState === 'hidden'; // 页面在后台
 let selfDepth = 0; // >0 时说明正在执行听诊喵自己的代码
+const FELT_MS = 200; // 「感觉得到的卡」：一下超过 0.2 秒。更短的只是滚动略掉帧，人基本感觉不到
+const fmt = ms => ms >= 1000 ? (ms / 1000).toFixed(1) + ' 秒' : Math.round(ms) + ' 毫秒';
+const fmtS = ms => (ms / 1000).toFixed(ms >= 10000 ? 0 : 1) + ' 秒';
+const zhTime = d => new Date(d).toLocaleTimeString('zh-CN', { hour12: false });
+const zhDate = d => new Date(d).toLocaleString('zh-CN', { hour12: false });
+// 「临时关掉」的东西：只在这次打开期间有效，刷新就恢复，不改任何设置
+const muted = { timers: new Set(), sheets: new Set() };
 
 // ════════════════ 1. 归属：这段代码是谁的 ════════════════
 // 归属键：tp:插件目录 / core:内置扩展 / st / lib:文件 / ext:域名 / th:酒馆助手脚本名 / thmsg / iframe:id / self / ?
@@ -79,7 +87,7 @@ function ownerFromStack(err = snapStack()) {
 function ownerFromFrame(el) {
     if (!el) return 'iframe:?';
     const id = el.id || '';
-    let m = id.match(/^TH-script--(.+)--[^-]+$/);
+    let m = id.match(/^TH-script--(.+?)--[0-9a-f]{8}-[0-9a-f-]+$/i) || id.match(/^TH-script--(.+)--[^-]+$/); // 编号是 UUID，自己就带横杠
     if (m) return 'th:' + m[1];
     if (/^TH-message--/.test(id)) return 'thmsg';
     return 'iframe:' + (id || el.name || el.className || '无名');
@@ -94,7 +102,7 @@ function label(k) {
     if (k === 'browser:style') return '浏览器·样式重算与排版';
     if (k === 'browser:font') return '浏览器·字体到达后重排';
     if (k === 'browser:css') return '浏览器·样式表变化后重算';
-    if (k === 'browser:other') return '浏览器内部工作（帧外排版 / 解析 / 内存回收，长帧说不清）';
+    if (k === 'browser:other') return '浏览器内部工作';
     const [t, ...rest] = k.split(':');
     const v = rest.join(':');
     switch (t) {
@@ -117,12 +125,18 @@ let cur = null;
 function newOp(name, kind) {
     return {
         id: ++opSeq, name, kind, t0: now(), wall: Date.now(), t1: 0, last: now(),
-        frames: 0, frameMs: 0, blockMs: 0, longest: 0, added: 0, nodes: 0,
-        lf: new Map(),     // 长帧内占用：归属 → ms
+        frames: 0, frameMs: 0, blockMs: 0, added: 0, nodes: 0,
+        longest: 0,        // 页面最长一下点不动多久
+        wait: 0,           // 点下去 / 按下键之后，等了多久画面才有反应（浏览器直接给的数）
+        felt: 0,           // 超过 0.2 秒的有几下
+        worst: null,       // 最长那一下：{ ms, parts: 归属 → ms }
+        blame: new Map(),  // 只算感觉得到的卡顿：归属 → 分摊到的等待时间（加起来 = 总等待，不重复）
+        lf: new Map(),     // 长帧内占用：归属 → ms（技术细节用）
         cb: new Map(),     // 回调明细：归属|种类 → {n, ms, max}
         heavy: [],         // 最重的几段脚本
-        notes: [],         // 字体、样式表、酒馆事件等时间线
+        notes: [],         // 时间线
         hold: false,       // 生成中：等结束事件再收账
+        hid: hiddenNow,    // 期间切过后台：闲时负载不拿它算
     };
 }
 function openOp(name, kind = '操作') {
@@ -135,27 +149,98 @@ function openOp(name, kind = '操作') {
 }
 function closeOp() {
     if (!cur) return;
-    cur.t1 = cur.last > cur.t0 ? cur.last : now();
-    cur.nodes = document.getElementsByTagName('*').length;
-    if (cur.added >= 500) cur.notes.push({ t: cur.t1 - cur.t0, text: `这期间页面新增了 ${cur.added} 个元素（现在一共 ${cur.nodes} 个）。元素越多，每次重算排版越久` });
-    // 后台账没东西就扔掉
-    if (cur.kind === '后台' && cur.frameMs < 100 && totalCb(cur) < 100) ops.splice(ops.indexOf(cur), 1);
-    else if (worth(cur)) blackbox?.keep(cur);
+    const op = cur;
+    const end = now();
+    op.t1 = op.kind !== '后台' && op.last > op.t0 ? op.last : end;
+    op.nodes = document.getElementsByTagName('*').length;
+    if (op.added >= 500) op.notes.push({ t: op.t1 - op.t0, text: `这期间页面新增了 ${op.added} 个元素（现在一共 ${op.nodes} 个）` });
     cur = null;
+    if (op.kind === '后台') {
+        keepIdle(op, end - op.t0);
+        if (!worth(op)) ops.splice(ops.indexOf(op), 1); // 没卡过的后台账不留，负载已经记进 idleLog
+    } else if (!op.hid) hist.add(op);
+    if (worth(op)) blackbox?.keep(op);
     ui?.dirty();
 }
 let probing = false;
 function bucket() {
     if (!settings.recording || probing) return null;
-    if (!cur) openOp('后台（没有操作时）', '后台');
+    if (!cur) openOp('没在操作的时候', '后台');
     return cur;
 }
 function totalCb(op) { let s = 0; for (const v of op.cb.values()) s += v.ms; return s; }
-function addLf(op, key, ms) { if (ms > 0.05) op.lf.set(key, (op.lf.get(key) || 0) + ms); }
+const addTo = (m, key, ms) => { if (ms > 0.05) m.set(key, (m.get(key) || 0) + ms); };
 function note(text) { const op = bucket(); if (op) { op.notes.push({ t: now() - op.t0, text }); if (op.notes.length > 200) op.notes.shift(); } }
+const worth = o => o.longest >= FELT_MS || o.wait >= FELT_MS;
+const feltMs = o => Math.max(o.longest, o.wait);
 
-// 回调计时
-const live = { cbMs: 0 }; // 给小挂件算实时负载
+// ── 闲着的时候谁在干活：最近约 5 分钟，每段 {wall, stuck, who: 归属 → {ms, kinds}} ──
+const idleLog = [];
+function idleSum(op, wall) {
+    const who = new Map();
+    for (const [k, v] of op.cb) {
+        const [o, kind] = k.split('|');
+        let r = who.get(o);
+        if (!r) who.set(o, r = { ms: 0, kinds: new Map() });
+        r.ms += v.ms;
+        const x = r.kinds.get(kind) || { n: 0, ms: 0 };
+        x.n += v.n; x.ms += v.ms; r.kinds.set(kind, x);
+    }
+    return { wall, stuck: op.blockMs, who };
+}
+function keepIdle(op, wall) {
+    if (op.hid || wall < 3000) return; // 切过后台的不算：浏览器会放慢定时器
+    idleLog.push(idleSum(op, wall));
+    if (idleLog.length > 10) idleLog.shift();
+}
+function idleLoad() {
+    let wall = 0, stuck = 0;
+    const who = new Map();
+    const live = cur?.kind === '后台' && !cur.hid && now() - cur.t0 > 8000 ? [idleSum(cur, now() - cur.t0)] : []; // 正在进行的这段也算
+    for (const s of [...idleLog, ...live]) {
+        wall += s.wall; stuck += s.stuck;
+        for (const [o, r] of s.who) {
+            let t = who.get(o);
+            if (!t) who.set(o, t = { k: o, ms: 0, kinds: new Map() });
+            t.ms += r.ms;
+            for (const [kind, x] of r.kinds) { const y = t.kinds.get(kind) || { n: 0, ms: 0 }; y.n += x.n; y.ms += x.ms; t.kinds.set(kind, y); }
+        }
+    }
+    return { wall, stuck, stuckPct: wall ? stuck / wall * 100 : 0,
+        rows: [...who.values()].filter(r => r.k !== 'self' && r.k !== 'tiny').map(r => ({ ...r, pct: wall ? r.ms / wall * 100 : 0 })).sort((a, b) => b.ms - a.ms) };
+}
+
+// ── 同一件事前后对比：每种操作记最近 5 次的卡顿，存在本机 ──
+const HIST_KEY = 'tzm:hist';
+const hist = (() => {
+    let h = {};
+    try { h = JSON.parse(localStorage.getItem(HIST_KEY) || '{}') || {}; } catch {}
+    const keyOf = op => op.name.replace(/^(世界书·[^「]+)「.*」$/, '$1');
+    return {
+        add(op) {
+            if (op.kind === '手动' ? false : /^点击「/.test(op.name) && !worth(op) && !h[keyOf(op)]) return; // 从没卡过的零碎点击不记
+            const k = keyOf(op), list = h[k] || [];
+            op.prev = list[list.length - 1] || null;
+            list.push(op.rec = { w: op.wall, ms: Math.round(feltMs(op)) });
+            delete h[k]; h[k] = list.slice(-5); // 重新插到末尾 = 最近用过
+            const keys = Object.keys(h);
+            for (const old of keys.slice(0, Math.max(0, keys.length - 60))) delete h[old];
+            try { localStorage.setItem(HIST_KEY, JSON.stringify(h)); } catch {}
+        },
+        fix(op) { if (op.rec) op.rec.ms = Math.round(feltMs(op)); }, // 结账之后才送到的卡顿，下次存盘时带上
+        clear() { h = {}; try { localStorage.removeItem(HIST_KEY); } catch {} },
+    };
+})();
+// 「上次 2.3 秒 → 这次 0.6 秒」。差别不到 30% 的不说，免得把正常波动当成效果
+function compare(op) {
+    const p = op.prev;
+    if (!p) return null;
+    const a = p.ms, b = feltMs(op);
+    if (Math.max(a, b) < FELT_MS || Math.abs(a - b) < Math.max(a, b) * 0.3) return null;
+    return { better: b < a, text: `上次（${zhDate(p.w).replace(/^\d+\//, '').replace(/:\d+$/, '')}）${fmtS(a)} → 这次 ${b < FELT_MS ? '不卡' : fmtS(b)}` };
+}
+
+// ── 回调计时 ──
 const heavyCalls = []; // 包装过的、超过 4ms 的回调：长帧里源文件显示成听诊喵时，靠它认回真正的主人
 // 回调套回调时（插件 A 的回调里触发了插件 B），各算各的「自己时间」，不重复记账
 const callStack = [];
@@ -171,7 +256,6 @@ function leave(f) {
 }
 function tally(owner, kind, ms, extra) {
     if (selfDepth || owner === 'self') return;
-    live.cbMs += ms;
     // 最外层的重回调记下时间段，长帧里源文件显示成听诊喵时按它认回主人
     if (lastTop && lastIncl >= 4) { const e = now(); heavyCalls.push({ s: e - lastIncl, e, owner, kind }); if (heavyCalls.length > 600) heavyCalls.splice(0, 300); }
     lastTop = false;
@@ -181,7 +265,7 @@ function tally(owner, kind, ms, extra) {
     let r = op.cb.get(k);
     if (!r) op.cb.set(k, r = { n: 0, ms: 0, max: 0, extra: 0 });
     r.n++; r.ms += ms; if (ms > r.max) r.max = ms; if (extra) r.extra += extra;
-    if (ms >= 2) op.last = now();
+    if (ms >= 2 && cur?.kind === '后台' || ms >= 30) op.last = now(); // 小循环一直在转，不能让它拖着账不结
 }
 
 // 收账：操作后安静一段时间就结账
@@ -193,10 +277,13 @@ ORIG.setInterval(() => {
     if (t - cur.last > settings.opGap || t - cur.t0 > 60000) closeOp();
 }, 400);
 
-// ════════════════ 3. 长动画帧（LoAF）：卡顿的帧里，时间花在谁身上 ════════════════
+// ════════════════ 3. 卡顿的那一下，时间花在谁身上 ════════════════
+// 优先用长动画帧（LoAF，Chrome / Edge / 安卓）；没有就用 longtask；再没有（iPhone / Safari）用心跳漂移
 let lastFontDone = -1e9, lastCssChange = -1e9;
-const recentFrames = []; // [结束时间, 时长] 给挂件用
-const loafSupported = PerformanceObserver.supportedEntryTypes?.includes('long-animation-frame');
+const recentFrames = []; // [结束时间, 卡了多久] 给徽章用
+const SUPPORT = PerformanceObserver.supportedEntryTypes || [];
+const loafSupported = SUPPORT.includes('long-animation-frame');
+const stallSource = loafSupported ? 'loaf' : SUPPORT.includes('longtask') ? 'longtask' : 'drift';
 
 function scriptOwner(s) {
     try {
@@ -205,84 +292,140 @@ function scriptOwner(s) {
     const k = ownerFromUrl(s.sourceURL);
     if (k !== 'self') return [k, ''];
     // 源文件是听诊喵 = 跑的是我们的计时包装，里面包着别人的函数
-    const a = s.startTime, b = s.startTime + s.duration;
-    let best = null, bestOv = 0;
+    const best = callsIn(s.startTime, s.startTime + s.duration)[0];
+    return best ? [best.owner, best.kind] : ['self', ''];
+}
+// 这段时间里跑过的重回调，重叠多的在前
+function callsIn(a, b) {
+    const out = [];
     for (let i = heavyCalls.length - 1; i >= 0; i--) {
         const c = heavyCalls[i];
         if (c.e < a - 5) break;
         const ov = Math.min(b, c.e) - Math.max(a, c.s);
-        if (ov > bestOv) { bestOv = ov; best = c; }
+        if (ov > 0) out.push({ ...c, ov });
     }
-    return best ? [best.owner, best.kind] : ['self', ''];
+    return out.sort((x, y) => y.ov - x.ov);
 }
 
-// 「感觉得到的卡」：一下超过 0.2 秒。比这短的（50~200ms）只会让滚动略掉帧，手机上基本感觉不到
-const FELT_MS = 200;
 // 酒馆在后台时浏览器会节流，那段时间的帧时长不代表卡；回到前台后 0.5 秒内的也不算
-let hiddenNow = document.visibilityState === 'hidden', visibleAt = -1e9;
-document.addEventListener('visibilitychange', () => { hiddenNow = document.visibilityState === 'hidden'; if (!hiddenNow) visibleAt = now(); });
-let probeWin = [Infinity, -Infinity]; // 查 CSS 自己会故意反复重算样式，这段时间的帧不算账
-const countable = start => !hiddenNow && start > visibleAt + 500 && !(start >= probeWin[0] - 50 && start <= probeWin[1] + 500);
-function addFrame(op, start, dur, block) {
-    recentFrames.push([start + dur, dur]);
+document.addEventListener('visibilitychange', () => { hiddenNow = document.visibilityState === 'hidden'; if (hiddenNow) { if (cur) cur.hid = true; } else visibleAt = now(); });
+let visibleAt = -1e9;
+// 听诊喵自己量东西的时段：会故意反复重算样式，和这些时段沾边的都不算账
+const quiet = [];
+function quietStart() { quiet.push([now(), Infinity]); if (quiet.length > 50) quiet.shift(); }
+function quietEnd() { const q = quiet[quiet.length - 1]; if (q) q[1] = now(); }
+const countable = (start, end) => !hiddenNow && start > visibleAt + 500 && !quiet.some(([a, b]) => start < b + 50 && end > a - 50);
+
+// 卡顿的消息总是晚一步到：按发生的时间归账，别记到后开的那笔（尤其是「没在操作」）头上
+function opFor(start, end) {
+    if (!settings.recording || probing) return null;
+    for (let i = ops.length - 1; i >= 0; i--) {
+        const o = ops[i];
+        if (o.t0 > end) continue;
+        if (o.kind !== '后台') return !o.t1 || start < o.t1 + 300 ? o : bucket();
+        const p = ops[i - 1];
+        return p && p.kind !== '后台' && p.t0 <= end && start < Math.max(p.t1, p.t0) + 300 ? p : o === cur ? o : bucket();
+    }
+    return bucket();
+}
+
+// parts：这一下里每个来源占的毫秒数。stall：真正点不动多久
+function addStall(op, end, dur, block, parts) {
+    // 帧时长含任务之间的空档，会夸大；阻塞时间 = 每段长任务超出 50ms 的部分，补回 50 就是点不动的时间
+    const stall = Math.min(dur, block + 50);
+    recentFrames.push([end, stall]);
     if (!op) return;
     op.frames++; op.frameMs += dur; op.blockMs += block;
-    if (dur >= FELT_MS) op.felt = (op.felt || 0) + 1;
-    if (dur > op.longest) op.longest = dur;
+    op.last = Math.max(op.last, end);
+    if (stall > op.longest) { op.longest = stall; op.worst = { ms: stall, parts }; hist.fix(op); }
+    if (stall < FELT_MS) return;
+    op.felt++;
+    let sum = 0; for (const v of parts.values()) sum += v;
+    if (sum) for (const [k, v] of parts) addTo(op.blame, k, stall * v / sum);
 }
-if (loafSupported) {
+
+if (stallSource === 'loaf') {
     new PerformanceObserver(list => {
         if (!settings.on) return;
         for (const f of list.getEntries()) {
-            if (!countable(f.startTime)) continue;
+            if (!countable(f.startTime, f.startTime + f.duration)) continue;
             const end = f.startTime + f.duration;
-            const op = bucket();
-            // blockingDuration = 真正点不动的时间（每段长任务超出 50ms 的部分 + 渲染）；duration 还含任务之间的空档，会把卡顿夸大好几倍
-            addFrame(op, f.startTime, f.duration, f.blockingDuration ?? Math.max(0, f.duration - 50));
-            if (!op) continue;
-            op.last = Math.max(op.last, end);
-            let scriptMs = 0, forced = 0;
+            const op = opFor(f.startTime, end);
+            const parts = new Map();
+            let scriptMs = 0;
             for (const s of f.scripts || []) {
                 const [who, via] = scriptOwner(s);
                 const fsl = s.forcedStyleAndLayoutDuration || 0;
-                scriptMs += s.duration; forced += fsl;
-                addLf(op, who, s.duration - fsl);
-                if (fsl > 0.5) addLf(op, who + '#forced', fsl);
+                scriptMs += s.duration;
+                // 公共库 / 酒馆本体里「逼着浏览器重排」的时间，慢在样式和页面大小上，不算它们头上；插件和脚本自己写的照算
+                const soft = who === 'st' || who.startsWith('lib:') ? fsl : 0;
+                addTo(parts, who, s.duration - soft); addTo(parts, 'browser:style', soft);
+                if (!op) continue;
+                addTo(op.lf, who, s.duration - fsl);
+                if (fsl > 0.5) addTo(op.lf, who + '#forced', fsl);
                 const viaSelf = ownerFromUrl(s.sourceURL) === 'self';
                 op.heavy.push({ who, ms: s.duration, forced: fsl, invoker: viaSelf ? (via || s.invoker || '') : (s.invoker || ''),
                     fn: viaSelf ? '' : (s.sourceFunctionName || ''), src: viaSelf ? '' : (s.sourceURL || '').split('/').slice(-2).join('/'),
                     pos: viaSelf ? -1 : s.sourceCharPosition });
             }
-            // 同一处代码合并成一条
-            const g = new Map();
-            for (const x of op.heavy) {
-                const k = x.who + '|' + x.invoker + '|' + x.fn + '|' + x.src + '|' + x.pos;
-                const y = g.get(k);
-                if (y) { y.ms += x.ms; y.forced += x.forced; y.n = (y.n || 1) + (x.n || 1); } else g.set(k, { ...x });
-            }
-            op.heavy = [...g.values()].sort((a, b) => b.ms - a.ms).slice(0, 8);
             // 样式与排版：styleAndLayoutStart 到帧尾
             const sl = f.styleAndLayoutStart ? Math.max(0, end - f.styleAndLayoutStart) : 0;
-            let slKey = 'browser:style';
-            if (f.startTime - lastFontDone < 400) slKey = 'browser:font';
-            else if (f.startTime - lastCssChange < 400) slKey = 'browser:css';
-            addLf(op, slKey, sl);
-            addLf(op, 'browser:other', Math.max(0, f.duration - scriptMs - sl));
+            const slKey = f.startTime - lastFontDone < 400 ? 'browser:font' : f.startTime - lastCssChange < 400 ? 'browser:css' : 'browser:style';
+            const block = f.blockingDuration ?? Math.max(0, f.duration - 50);
+            // 帧时长里有任务之间的空等，不是谁在忙；只有「点不动的时间」里解释不了的部分才算浏览器内部
+            const other = Math.max(0, Math.min(f.duration, block + 50) - scriptMs - sl);
+            addTo(parts, slKey, sl); addTo(parts, 'browser:other', other);
+            if (op) {
+                addTo(op.lf, slKey, sl); addTo(op.lf, 'browser:other', other);
+                // 同一处代码合并成一条
+                const g = new Map();
+                for (const x of op.heavy) {
+                    const k = x.who + '|' + x.invoker + '|' + x.fn + '|' + x.src + '|' + x.pos;
+                    const y = g.get(k);
+                    if (y) { y.ms += x.ms; y.forced += x.forced; y.n = (y.n || 1) + (x.n || 1); } else g.set(k, { ...x });
+                }
+                op.heavy = [...g.values()].sort((a, b) => b.ms - a.ms).slice(0, 8);
+            }
+            addStall(op, end, f.duration, block, parts);
         }
         ui?.dirty();
     }).observe({ type: 'long-animation-frame', buffered: true });
-} else if (PerformanceObserver.supportedEntryTypes?.includes('longtask')) {
+} else {
+    // 只知道「卡了多久」，靠计时过的回调去对是谁；对不上的算浏览器内部
+    const plain = (start, dur) => {
+        if (!settings.on || !countable(start, start + dur)) return;
+        const parts = new Map();
+        let known = 0;
+        for (const c of callsIn(start, start + dur)) { addTo(parts, c.owner, c.ov); known += c.ov; }
+        addTo(parts, 'browser:other', Math.max(0, dur - known));
+        const op = opFor(start, start + dur);
+        if (op) for (const [k, v] of parts) addTo(op.lf, k, v);
+        addStall(op, start + dur, dur, Math.max(0, dur - 50), parts);
+        ui?.dirty();
+    };
+    if (stallSource === 'longtask') new PerformanceObserver(l => l.getEntries().forEach(e => plain(e.startTime, e.duration))).observe({ type: 'longtask', buffered: true });
+    else {
+        let beat = now();
+        ORIG.setInterval(() => { const t = now(), late = t - beat - 100; if (late > 100) plain(beat + 100, late); beat = t; }, 100);
+    }
+}
+
+// 点下去到画面有反应，等了多久：浏览器直接给的数，最接近手感
+if (SUPPORT.includes('event')) {
     new PerformanceObserver(list => {
-        if (!settings.on) return;
+        if (!settings.on || !settings.recording) return;
         for (const e of list.getEntries()) {
-            if (!countable(e.startTime)) continue;
-            const op = bucket();
-            addFrame(op, e.startTime, e.duration, Math.max(0, e.duration - 50));
+            if (!/^(click|pointerup|keydown|input|change)$/.test(e.name) || !countable(e.startTime, e.startTime + e.duration)) continue;
+            if (e.target?.closest?.('#tzm-root')) continue;
+            // 归到这次按下时开的那笔账
+            let op = null;
+            for (let i = ops.length - 1; i >= 0; i--) if (ops[i].t0 <= e.processingEnd + 1) { op = ops[i]; break; }
             if (!op) continue;
-            addLf(op, '?', e.duration);
+            if (e.duration > op.wait) { op.wait = e.duration; hist.fix(op); }
+            recentFrames.push([e.startTime + e.duration, e.duration]);
         }
         ui?.dirty();
-    }).observe({ type: 'longtask', buffered: true });
+    }).observe({ type: 'event', durationThreshold: 104, buffered: true });
 }
 
 // ════════════════ 4. 插桩：观察器 / 定时器 / 动画帧 / 事件监听，按「谁注册的」计时 ════════════════
@@ -290,6 +433,21 @@ const active = { observers: new Map(), intervals: new Map() }; // 归属 → 当
 const bump = (m, k, d) => m.set(k, Math.max(0, (m.get(k) || 0) + d));
 const HOT_EVENTS = new Set(['scroll', 'wheel', 'mousemove', 'pointermove', 'touchmove', 'input', 'keydown', 'keyup', 'resize',
     'message', 'click', 'pointerdown', 'mousedown', 'focusin', 'focusout', 'selectionchange', 'transitionend', 'animationend']);
+
+const styleSnap = new WeakMap(); // <style> 元素 → 创建时的调用栈
+function styleOwner(el) {
+    const s = el && styleSnap.get(el);
+    if (typeof s === 'string') return s;
+    let k = s ? ownerFromStack(s) : '?';
+    // 酒馆助手脚本的栈只写 about:srcdoc：拿样式的 id、栈里的文件名（现场解压再跑的脚本会用 sourceURL 起名），看哪个 iframe 的代码里提到过
+    if (k === '?' || k.startsWith('iframe:')) {
+        const files = (s?.stack || '').match(/[\w.\-\u4e00-\u9fa5]+\.js(?=:\d+:\d+)/g) || [];
+        for (const t of [el?.id, ...new Set(files)]) if (t?.length >= 6) { const f = frameMentioning(t); if (f) { k = f; break; } }
+    }
+    if (!el) return k;
+    styleSnap.set(el, k);
+    return k;
+}
 
 function instrument(win, fixedOwner) {
     if (!settings.on) return; // 总开关关着：一点都不碰页面（打开时再补）
@@ -339,7 +497,7 @@ function instrument(win, fixedOwner) {
         win.setInterval = function (fn, ms, ...a) {
             if (typeof fn !== 'function' || selfDepth) return si.call(win, fn, ms, ...a);
             const owner = ownerOf(fn);
-            const id = si.call(win, function () { const t = enter(); try { return fn.apply(this, arguments); } finally { tally(owner, `循环定时器（每 ${ms || 0}ms）`, leave(t)); } }, ms, ...a);
+            const id = si.call(win, function () { if (muted.timers.has(owner)) return; const t = enter(); try { return fn.apply(this, arguments); } finally { tally(owner, `循环定时器（每 ${ms || 0}ms）`, leave(t)); } }, ms, ...a);
             intervalOwner.set(id, owner); bump(active.intervals, owner, 1);
             return id;
         };
@@ -388,6 +546,16 @@ function instrument(win, fixedOwner) {
         };
     }
 
+    // 谁在往页面里塞样式：只在创建 <style> 时拍一下栈
+    if (!fixedOwner && win.Document) {
+        const dp = win.Document.prototype, create = dp.createElement;
+        dp.createElement = function (tag, opts) {
+            const el = arguments.length > 1 ? create.call(this, tag, opts) : create.call(this, tag);
+            if (tag === 'style' || tag === 'STYLE') styleSnap.set(el, snapStack());
+            return el;
+        };
+    }
+
     // 谁在加字体
     if (win.FontFace) {
         const FF = win.FontFace;
@@ -407,6 +575,13 @@ function instrument(win, fixedOwner) {
 instrument(window, null);
 
 // 同源 iframe（酒馆助手脚本、消息美化）也插桩，归到 iframe 自己名下
+function frameMentioning(text) {
+    for (const ref of frameRefs) {
+        const el = ref.deref();
+        try { if (el?.srcdoc?.includes(text) || [...(el?.contentDocument?.scripts || [])].some(s => s.textContent.includes(text))) return ownerFromFrame(el); } catch {}
+    }
+    return null;
+}
 const frameSeen = new WeakSet();
 const frameRefs = []; // 能遍历的弱引用，给 realmOwner 用
 // 调用栈只看得到 about:srcdoc 时，用「这个函数是在哪个页面里创建的」认出是哪个 iframe
@@ -547,7 +722,7 @@ function hookEventSource(ctx) {
     es.emit = async function (event, ...args) {
         if (localStorage.getItem('eventTracing') === 'true') console.trace('Event emitted: ' + event, args);
         else console.debug('Event emitted: ' + event);
-        onStEvent(event);
+        onStEvent(event, args);
         if (typeof this.events[event] === 'object') {
             const listeners = this.events[event].slice();
             for (const fn of listeners) {
@@ -559,7 +734,7 @@ function hookEventSource(ctx) {
     es.emitAndWait = function (event, ...args) {
         if (localStorage.getItem('eventTracing') === 'true') console.trace('Event emitted: ' + event, args);
         else console.debug('Event emitted: ' + event);
-        onStEvent(event);
+        onStEvent(event, args);
         if (typeof this.events[event] === 'object') {
             for (const fn of this.events[event].slice()) {
                 try { runOne(fn, args, event); } catch (err) { console.error(err); console.trace('Error in event listener'); }
@@ -570,10 +745,13 @@ function hookEventSource(ctx) {
 }
 
 // 酒馆事件 → 开账 / 结账
-function onStEvent(e) {
+let dry = false; // 酒馆算 token 时会「空跑」一遍生成，不是真的在回复
+function onStEvent(e, args = []) {
     if (!settings.recording) return;
+    if (e === 'generation_started') { dry = args[2] === true; }
+    if (dry && /^generation_/.test(e)) return;
     switch (e) {
-        case 'chat_id_changed': openOp('打开 / 切换聊天', '酒馆'); break;
+        case 'chat_id_changed': if (cur?.hold && cur.name.startsWith('页面启动')) { note('打开聊天'); break; } openOp('打开 / 切换聊天', '酒馆'); break;
         case 'generation_started':
             if (cur && cur.kind !== '后台' && now() - cur.t0 < 3000 && !cur.hold) { cur.name += ' → 生成回复'; cur.hold = true; }
             else openOp('生成回复', '酒馆').hold = true;
@@ -593,6 +771,12 @@ function describe(el) {
     if (!text && !/^(TEXTAREA|INPUT|SELECT)$/.test(t.tagName)) text = (t.textContent || '').trim();
     if (!text && /^(TEXTAREA|INPUT)$/.test(t.tagName)) text = t.getAttribute('placeholder') || (t.labels?.[0]?.textContent || '').trim() || '输入框';
     text = text.replace(/\s+/g, ' ').slice(0, 18);
+    // 报告会发给别人看：聊天里的文字一个字都不带。酒馆自己的消息按钮（有 title 的）照常显示名字
+    if (el.closest('#chat')) {
+        const own = el.closest('.mes_buttons, .mes_edit_buttons, .swipe_left, .swipe_right, .swipeRightBlock');
+        text = own ? (el.closest('[title]')?.getAttribute('title') || '消息按钮').slice(0, 18) : el.closest('button, a, summary, label, .menu_button') ? '消息里的按钮' : '消息区';
+        return { id: '', text };
+    }
     // 带编号的 id（world_entry_content_57）对人没意义
     const id = /_\d+$|\d{4,}/.test(t.id || '') ? '' : (t.id || '');
     return { id, text };
@@ -618,18 +802,19 @@ const CLICK_NAMES = {
     'hm-theme-font-button': '打开字体设置', 'hm-theme-scheme-button': '切换日夜',
 };
 document.addEventListener('click', e => {
-    if (!settings.recording || selfDepth || e.target.closest?.('#tzm-root')) return;
+    if (!e.isTrusted || !settings.recording || selfDepth || e.target.closest?.('#tzm-root, #tzm-menu')) return; // 脚本自己触发的点击不算你的操作
     const el = e.target;
     if (el.closest?.('.hm-font-popup [data-action="apply"]')) return openOp('应用字体');
     if (el.closest?.('.swipe_left, .swipe_right')) return openOp('切换回复（swipe）');
     if (el.closest?.('.drawer-toggle, .drawer-icon')) { const d = describe(el); return openOp('打开面板 ' + (d.text || d.id)); }
     const wi = describeWorldEntry(el);
     if (wi) return openOp(wi);
+    if (el.id === 'send_textarea') return openOp('点进聊天输入框');
     const d = describe(el);
     openOp(CLICK_NAMES[d.id] || ('点击「' + (d.text || d.id || el.tagName.toLowerCase()) + '」'));
 }, true);
 document.addEventListener('change', e => {
-    if (!settings.recording || e.target.closest?.('#tzm-root')) return;
+    if (!e.isTrusted || !settings.recording || e.target.closest?.('#tzm-root')) return;
     const el = e.target;
     if (el.id === 'themes') return openOp('切换主题 → ' + el.value);
     if (el.tagName === 'SELECT') return openOp('切换「' + (describe(el).id || '下拉框') + '」→ ' + (el.selectedOptions?.[0]?.textContent || el.value).trim().slice(0, 24));
@@ -639,259 +824,7 @@ document.addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.shiftKey && e.target.id === 'send_textarea' && settings.recording) openOp('发送消息');
 }, true);
 
-// ════════════════ 8. 体检：一次性快照 ════════════════
-function checkup() {
-    selfDepth++;
-    try {
-        const r = {};
-        const all = document.getElementsByTagName('*');
-        r.nodes = all.length;
-        r.mes = document.querySelectorAll('#chat .mes').length;
-        // 元素都在哪：关着的面板（display:none）基本不参与排版，开着的才贵
-        const regions = [['#chat', '聊天区'], ['#WorldInfo', '世界书'], ['#right-nav-panel', '角色卡面板'], ['#left-nav-panel', 'AI 配置 / 预设'],
-            ['#rm_extensions_block', '扩展面板'], ['#user-settings-block', '用户设置'], ['#AdvancedFormatting', '高级格式'], ['#PersonaManagement', '用户身份'], ['#Backgrounds', '背景']];
-        let counted = 0;
-        r.regions = regions.map(([q, name]) => {
-            const el = document.querySelector(q);
-            if (!el) return null;
-            const n = el.getElementsByTagName('*').length; counted += n;
-            const open = !el.classList.contains('closedDrawer') && getComputedStyle(el).display !== 'none';
-            return { name, n, open };
-        }).filter(Boolean).sort((a, b) => b.n - a.n);
-        r.regions.push({ name: '其他', n: all.length - counted, open: true });
-        r.wiEntries = document.querySelectorAll('#world_popup_entries_list .world_entry').length;
-        const frames = [...document.querySelectorAll('iframe')];
-        r.iframes = frames.length;
-        r.thScripts = frames.map(f => ownerFromFrame(f)).filter(k => k.startsWith('th:')).map(k => k.slice(3));
-        let rules = 0, fontFaces = 0, hasRule = 0;
-        const sheetList = [];
-        for (const s of document.styleSheets) {
-            try {
-                const n = s.cssRules.length; rules += n;
-                for (const ru of s.cssRules) if (ru.type === 5) fontFaces++;
-                const own = s.ownerNode;
-                sheetList.push({ name: own?.id ? '#' + own.id : (s.href || '').split('/').pop() || '<style>', n });
-                if (own?.textContent && /\[class[~*^$|]?=/.test(own.textContent)) hasRule++;
-            } catch {}
-        }
-        r.cssRules = rules; r.fontFaceRules = fontFaces; r.fontsLoaded = document.fonts ? [...document.fonts].filter(f => f.status === 'loaded').length : 0;
-        r.fontsTotal = document.fonts?.size || 0;
-        r.bigSheets = sheetList.sort((a, b) => b.n - a.n).slice(0, 5);
-        r.classAttrSelectorSheets = hasRule;
-        // 动画：无限循环的最费电
-        const anims = document.getAnimations ? document.getAnimations().filter(a => a.playState === 'running') : [];
-        const loop = new Map();
-        for (const a of anims) {
-            const t = a.effect?.target, timing = a.effect?.getTiming?.() || {};
-            const props = new Set((a.effect?.getKeyframes?.() || []).flatMap(k => Object.keys(k)).filter(p => !['offset', 'easing', 'composite', 'computedOffset'].includes(p)));
-            const key = (a.animationName || a.constructor.name) + ' @ ' + sel(t);
-            const v = loop.get(key) || { n: 0, infinite: timing.iterations === Infinity, props: [...props].join(',') };
-            v.n++; loop.set(key, v);
-        }
-        r.anims = [...loop].map(([k, v]) => ({ k, ...v })).sort((a, b) => (b.infinite - a.infinite) || b.n - a.n).slice(0, 12);
-        r.animTotal = anims.length;
-        // 毛玻璃 / 滤镜：抽查前 6000 个元素
-        let blur = 0, filt = 0; const blurEx = [];
-        for (let i = 0; i < Math.min(all.length, 6000); i++) {
-            const cs = getComputedStyle(all[i]);
-            const bf = cs.backdropFilter || cs.webkitBackdropFilter;
-            if (bf && bf !== 'none') { blur++; if (blurEx.length < 5) blurEx.push(sel(all[i]) + ' ' + bf); }
-            if (cs.filter && cs.filter !== 'none') filt++;
-        }
-        r.blur = blur; r.blurEx = blurEx; r.filter = filt;
-        r.heap = performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : null;
-        r.observers = [...active.observers].filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
-        r.intervals = [...active.intervals].filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
-        r.loaf = loafSupported;
-        r.at = new Date().toLocaleTimeString();
-        return r;
-    } finally { selfDepth--; }
-}
-function sel(el) {
-    if (!el || el.nodeType !== 1) return '?';
-    let s = el.tagName.toLowerCase();
-    if (el.id) return s + '#' + el.id;
-    const c = [...el.classList].slice(0, 2).join('.');
-    return s + (c ? '.' + c : '');
-}
-
-// ════════════════ 8b. 查 CSS：在当前界面上，轮流关掉每份样式 / 主题的每一段，看整页重算快了多少 ════════════════
-// 三种探针都是真实场景会遇到的：
-//   换 class —— 任何元素换 class（展开条目、切状态）时浏览器要不要大面积重算
-//   改变量   —— 整页样式重算一次（切日夜、换主题变量）
-//   宽度变 1px —— 整页重新排版一次（手机弹键盘、拖窗口、容器查询全部重跑）
-let lastProbe = null;
-function splitCss(text) {
-    const blocks = []; let depth = 0, start = 0, inC = false, inS = null;
-    for (let i = 0; i < text.length; i++) {
-        const c = text[i], n = text[i + 1];
-        if (inC) { if (c === '*' && n === '/') { inC = false; i++; } continue; }
-        if (inS) { if (c === '\\') { i++; continue; } if (c === inS) inS = null; continue; }
-        if (c === '/' && n === '*') { inC = true; i++; continue; }
-        if (c === '"' || c === "'") { inS = c; continue; }
-        if (c === '{') depth++;
-        if (c === '}') { depth--; if (depth === 0) { blocks.push(text.slice(start, i + 1)); start = i + 1; } }
-    }
-    // 按段注释分组：/* 世界书条目 */ 这种
-    const groups = []; let g = null;
-    for (const b of blocks) {
-        const m = b.match(/^\s*\/\*\s*([^*\n]{1,40})/);
-        if (m || !g) { g = { name: m ? m[1].replace(/[：:。，,].*$/, '').trim() : '开头', css: '' }; groups.push(g); }
-        g.css += b;
-    }
-    return groups;
-}
-function sheetName(sheet) {
-    const own = sheet.ownerNode;
-    if (own?.id === 'custom-style') return '主题自定义 CSS（' + (window.SillyTavern?.getContext?.().powerUserSettings?.theme || '当前主题') + '）';
-    if (sheet.href) { const k = ownerFromUrl(sheet.href); return (k === 'st' ? '酒馆·' : label(k) + '·') + decodeURIComponent(sheet.href.split('/').pop().split('?')[0]); }
-    return own?.id ? '#' + own.id : (own?.dataset && Object.keys(own.dataset)[0] ? '内联样式·' + Object.keys(own.dataset)[0] : '内联 <style>');
-}
-async function cssProbe(onProgress) {
-    const root = document.documentElement, body = document.body;
-    const med = a => a.slice().sort((x, y) => x - y)[a.length >> 1];
-    const frame = () => new Promise(r => ORIG.setTimeout(r, 0));
-    const oldMargin = body.style.marginRight;
-    let flip = 0;
-    const once = () => {
-        flip++;
-        let t = now(); root.classList.toggle('tzm-probe'); void body.offsetHeight; const a = now() - t;
-        t = now(); root.style.setProperty('--tzm-probe', String(flip)); void body.offsetHeight; const b = now() - t;
-        t = now(); body.style.marginRight = flip % 2 ? '1px' : oldMargin; void body.offsetHeight; const c = now() - t;
-        return [a, b, c];
-    };
-    const measure = (n) => {
-        once(); once(); // 先热一下
-        const A = [], B = [], C = [];
-        for (let i = 0; i < n; i++) { const [a, b, c] = once(); A.push(a); B.push(b); C.push(c); }
-        const r = { cls: med(A), vars: med(B), layout: med(C) };
-        r.total = r.cls + r.vars + r.layout;
-        return r;
-    };
-    probing = true; selfDepth++;
-    probeWin = [now(), Infinity];
-    const look = () => {
-        const b = getComputedStyle(document.body), bg = document.getElementById('bg1') || document.getElementById('bg_custom');
-        return [b.backgroundColor, b.backgroundImage, b.color, bg ? getComputedStyle(bg).backgroundImage : ''].join('|');
-    };
-    const lookBefore = look();
-    const custom = document.getElementById('custom-style');
-    const customSheet = custom?.sheet;
-    const extra = new CSSStyleSheet();
-    const adopted = [...document.adoptedStyleSheets]; // 注意：原值是活数组，必须拷一份
-    const disabledBefore = new Map([...document.styleSheets].map(s => [s, s.disabled]));
-    let chatDisplay = null;
-    try {
-        onProgress?.('先量一下现在的样子…');
-        await frame();
-        const base = measure(3);
-        const runs = base.total > 600 ? 1 : base.total > 150 ? 2 : 3;
-        const chat = document.getElementById('chat');
-        const inChat = s => !!(chat && s.ownerNode && chat.contains(s.ownerNode));
-        const sheets = [...document.styleSheets].filter(s => { try { return !s.disabled && !inChat(s) && s.cssRules.length >= 20 && !(s.href || '').includes(SELF_DIR); } catch { return false; } });
-        const bySheet = [];
-        for (const [i, sh] of sheets.entries()) {
-            onProgress?.(`逐份关掉样式表 ${i + 1}/${sheets.length}…`);
-            await frame();
-            const b0 = measure(runs);
-            sh.disabled = true;
-            const m = measure(runs);
-            sh.disabled = false;
-            bySheet.push({ name: sheetName(sh), rules: sh.cssRules.length, saved: b0.total - m.total, m, b0 });
-        }
-        // 美化 UI：消息里的 <style>（正则美化 / 前端卡塞进来的）一起关；再把整个聊天区藏起来量一次
-        const mesSheets = [...document.styleSheets].filter(s => !s.disabled && inChat(s));
-        if (mesSheets.length) {
-            onProgress?.('关掉消息里的美化样式…'); await frame();
-            const b0 = measure(runs);
-            let rules = 0; for (const s of mesSheets) { try { rules += s.cssRules.length; } catch {} s.disabled = true; }
-            const m = measure(runs);
-            for (const s of mesSheets) s.disabled = false;
-            bySheet.push({ name: `消息里的美化样式（${mesSheets.length} 份）`, rules, saved: b0.total - m.total, m, b0 });
-        }
-        if (chat) {
-            onProgress?.('把聊天区藏起来量一次…'); await frame();
-            const b0 = measure(runs);
-            chatDisplay = chat.style.display; chat.style.display = 'none';
-            const m = measure(runs);
-            chat.style.display = chatDisplay; chatDisplay = null;
-            bySheet.push({ name: `整个聊天区（${chat.querySelectorAll('.mes').length} 条消息，含美化内容）`, els: chat.getElementsByTagName('*').length, saved: b0.total - m.total, m, b0 });
-        }
-        bySheet.sort((a, b) => b.saved - a.saved);
-        // 主题自定义 CSS：按段再细查
-        let bySection = [];
-        if (customSheet && custom.textContent.length > 2000) {
-            const groups = splitCss(custom.textContent);
-            // 太多段就先分成 ≤12 组，再展开最慢的那组
-            const chunk = (list, k) => { const size = Math.ceil(list.length / k); const out = []; for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size)); return out; };
-            const full = new CSSStyleSheet();
-            full.replaceSync(groups.map(g => g.css).join('\n'));
-            const without = async (skip, label, idx, total) => {
-                onProgress?.(`细查主题 CSS ${idx}/${total}…`);
-                await frame();
-                customSheet.disabled = true;
-                document.adoptedStyleSheets = [...adopted, full];
-                const b0 = measure(runs);
-                extra.replaceSync(groups.filter(g => !skip.includes(g)).map(g => g.css).join('\n'));
-                document.adoptedStyleSheets = [...adopted, extra];
-                const m = measure(runs);
-                return { name: label, saved: b0.total - m.total, m, b0, groups: skip };
-            };
-            const chunks = groups.length > 12 ? chunk(groups, 12) : groups.map(g => [g]);
-            const rough = [];
-            for (const [i, c] of chunks.entries()) rough.push(await without(c, c.map(g => g.name).join(' / '), i + 1, chunks.length));
-            rough.sort((a, b) => b.saved - a.saved);
-            bySection = rough;
-            const worst = rough[0];
-            if (worst && worst.groups.length > 1 && worst.saved > base.total * 0.15) {
-                const fine = [];
-                for (const [i, g] of worst.groups.entries()) fine.push(await without([g], g.name, i + 1, worst.groups.length));
-                fine.sort((a, b) => b.saved - a.saved);
-                bySection = [...fine.slice(0, 5), ...rough.slice(1)].sort((a, b) => b.saved - a.saved);
-            }
-        }
-        lastProbe = { at: new Date().toLocaleTimeString(), nodes: document.getElementsByTagName('*').length, base, bySheet, bySection };
-        return lastProbe;
-    } finally {
-        document.adoptedStyleSheets = adopted;
-        for (const [sh, d] of disabledBefore) { try { sh.disabled = d; } catch {} }
-        body.style.marginRight = oldMargin;
-        if (chatDisplay !== null) document.getElementById('chat').style.display = chatDisplay;
-        root.classList.remove('tzm-probe'); root.style.removeProperty('--tzm-probe');
-        // 遇到过查完掉背景：每份样式表再拨一下开关，主题 CSS 重新解析一遍，让浏览器从头算
-        for (const [sh, d] of disabledBefore) { try { sh.disabled = !d; sh.disabled = d; } catch {} }
-        if (custom?.isConnected) custom.textContent = custom.textContent;
-        void document.body.offsetHeight;
-        const lookAfter = look();
-        if (lastProbe) lastProbe.restoreOk = lookAfter === lookBefore;
-        if (lookAfter !== lookBefore) console.warn('[听诊喵] 查 CSS 后样式和之前不一样', { lookBefore, lookAfter });
-        probeWin[1] = now();
-        selfDepth--; probing = false;
-    }
-}
-async function saveToServer(text, tag = 'report') {
-    const ctx = window.SillyTavern?.getContext?.();
-    const d = new Date(), pad = n => String(n).padStart(2, '0');
-    const name = `tingzhenmiao-${tag}-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.md`;
-    const bytes = new TextEncoder().encode(text);
-    let bin = ''; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-    const headers = ctx?.getRequestHeaders?.() || { 'Content-Type': 'application/json' };
-    const r = await fetch('/api/files/upload', { method: 'POST', headers, body: JSON.stringify({ name, data: btoa(bin) }) });
-    if (!r.ok) throw new Error('酒馆拒绝了上传：' + r.status + ' ' + (await r.text()).slice(0, 80));
-    return (await r.json()).path || name;
-}
-function probeMarkdown(p) {
-    if (!p) return '';
-    const L = ['## 查 CSS（' + p.at + '，页面元素 ' + p.nodes + ' 个' + (p.restoreOk === false ? '；⚠️ 查完后样式和之前不完全一样' : '') + '）',
-        `现在整页重算一次：${fmt(p.base.total)}（换 class ${fmt(p.base.cls)}、改变量 ${fmt(p.base.vars)}、宽度变 1px ${fmt(p.base.layout)}）`];
-    const top = p.bySheet.filter(x => x.saved > 5).slice(0, 6);
-    if (top.length) { L.push('', '关掉哪份样式表能省多少：'); for (const x of top) L.push(`- ${x.name}（${x.els != null ? x.els + ' 个元素' : x.rules + ' 条规则'}）：省 ${fmt(x.saved)}`); }
-    const sec = p.bySection.filter(x => x.saved > 5).slice(0, 6);
-    if (sec.length) { L.push('', '主题 CSS 里去掉哪一段能省多少：'); for (const x of sec) L.push(`- 「${x.name}」：省 ${fmt(x.saved)}（换 class ${fmt(x.b0.cls - x.m.cls)} / 变量 ${fmt(x.b0.vars - x.m.vars)} / 排版 ${fmt(x.b0.layout - x.m.layout)}）`); }
-    return L.join('\n') + '\n';
-}
-
-// ════════════════ 8c. 黑匣子：页面崩了 / 被系统重载也留得下记录；面板为什么被关上 ════════════════
+// ════════════════ 7b. 黑匣子：页面崩了 / 被系统重载也留得下记录；面板为什么被关上 ════════════════
 // 手机内存不够时，系统会直接把页面杀掉重载 —— 看起来就像「世界书掉回了聊天页」。
 // 每 3 秒往 localStorage 写一次心跳；正常离开（pagehide）会标记 clean。下次启动时心跳没标 clean = 上次是意外中断。
 const HB_KEY = 'tzm:hb', LOG_KEY = 'tzm:log', PREV_KEY = 'tzm:prev';
@@ -969,12 +902,357 @@ function watchDrawers() {
     }
 }
 
-// ════════════════ 9. 诊断：说人话 ════════════════
+// ════════════════ 8. 听诊：页面底子、样式表静态扫描、轮流关掉实测 ════════════════
+function sel(el) {
+    if (!el || el.nodeType !== 1) return '?';
+    let s = el.tagName.toLowerCase();
+    if (el.id) return s + '#' + el.id;
+    const c = [...el.classList].slice(0, 2).join('.');
+    return s + (c ? '.' + c : '');
+}
+
+// ── 8a. 快照 ──
+function checkup() {
+    if (!probing) quietStart(); // 体检自己花的时间不记账
+    selfDepth++;
+    try {
+        const r = { at: zhTime(Date.now()) };
+        const all = document.getElementsByTagName('*');
+        r.nodes = all.length;
+        r.mes = document.querySelectorAll('#chat .mes').length;
+        // 元素都在哪：关着的面板（display:none）基本不参与排版，开着的才贵
+        const regions = [['#chat', '聊天区'], ['#WorldInfo', '世界书'], ['#right-nav-panel', '角色卡面板'], ['#left-nav-panel', 'AI 配置 / 预设'],
+            ['#rm_extensions_block', '扩展面板'], ['#user-settings-block', '用户设置'], ['#AdvancedFormatting', '高级格式'], ['#PersonaManagement', '用户身份'], ['#Backgrounds', '背景']];
+        let counted = 0;
+        r.regions = regions.map(([q, name]) => {
+            const el = document.querySelector(q);
+            if (!el) return null;
+            const n = el.getElementsByTagName('*').length; counted += n;
+            return { name, n, open: !el.classList.contains('closedDrawer') && getComputedStyle(el).display !== 'none' };
+        }).filter(Boolean).sort((a, b) => b.n - a.n);
+        r.regions.push({ name: '其他', n: all.length - counted, open: true });
+        r.wiEntries = document.querySelectorAll('#world_popup_entries_list .world_entry').length;
+        const frames = [...document.querySelectorAll('iframe')];
+        r.iframes = frames.length;
+        r.mesFrames = frames.filter(f => f.closest('#chat')).length;
+        r.thScripts = frames.map(f => ownerFromFrame(f)).filter(k => k.startsWith('th:')).map(k => k.slice(3));
+        let rules = 0, fontFaces = 0;
+        const sheets = [];
+        for (const s of document.styleSheets) {
+            try {
+                const n = s.cssRules.length; rules += n;
+                for (const ru of s.cssRules) if (ru.type === 5) fontFaces++;
+                sheets.push({ name: sheetName(s), n });
+            } catch {}
+        }
+        r.cssRules = rules; r.fontFaceRules = fontFaces;
+        r.fontsLoaded = document.fonts ? [...document.fonts].filter(f => f.status === 'loaded').length : 0;
+        r.fontsTotal = document.fonts?.size || 0;
+        r.bigSheets = sheets.sort((a, b) => b.n - a.n).slice(0, 5);
+        // 动画：只动 transform / opacity 的交给显卡，很便宜；动别的属性每帧都要重画
+        const loop = new Map();
+        const anims = document.getAnimations ? document.getAnimations().filter(a => a.playState === 'running' && !a.effect?.target?.closest?.('#tzm-root')) : [];
+        for (const a of anims) {
+            const t = a.effect?.target, timing = a.effect?.getTiming?.() || {};
+            const props = new Set((a.effect?.getKeyframes?.() || []).flatMap(k => Object.keys(k)).filter(p => !['offset', 'easing', 'composite', 'computedOffset'].includes(p)));
+            const key = (a.animationName || a.constructor.name) + ' @ ' + sel(t);
+            const v = loop.get(key) || { n: 0, infinite: timing.iterations === Infinity, props: [...props].join(','), cheap: [...props].every(p => /^(transform|opacity|translate|rotate|scale)$/.test(p)) };
+            v.n++; loop.set(key, v);
+        }
+        r.anims = [...loop].map(([k, v]) => ({ k, ...v })).sort((a, b) => (b.infinite - a.infinite) || (a.cheap - b.cheap) || b.n - a.n).slice(0, 12);
+        r.animTotal = anims.length;
+        // 毛玻璃：先从规则里找写了 backdrop-filter 的选择器，再数看得见的（逐个元素问太贵）
+        const glass = new Set();
+        for (const s of document.styleSheets) {
+            try { if (s.disabled) continue; for (const ru of walkRules(s.cssRules)) if (ru.style?.backdropFilter && ru.style.backdropFilter !== 'none') { try { document.querySelectorAll(ru.selectorText).forEach(e => glass.add(e)); } catch {} } } catch {}
+        }
+        r.blur = [...glass].filter(e => { const bf = getComputedStyle(e).backdropFilter; return bf && bf !== 'none' && !/^blur\(0(px)?\)$/.test(bf) && e.checkVisibility?.() !== false && e.getClientRects().length; }).length;
+        r.heap = blackbox.heap();
+        r.observers = [...active.observers].filter(([k, n]) => n > 0 && k !== 'self').sort((a, b) => b[1] - a[1]);
+        r.intervals = [...active.intervals].filter(([k, n]) => n > 0 && k !== 'self').sort((a, b) => b[1] - a[1]);
+        return r;
+    } finally { selfDepth--; if (!probing) quietEnd(); }
+}
+
+// ── 8b. 样式表：是谁的、有没有写得特别贵的选择器、有没有重复塞 ──
+const inChat = s => !!s.ownerNode?.closest?.('#chat');
+const isTheme = s => s.ownerNode?.id === 'custom-style';
+function sheetOwner(s) {
+    if (isTheme(s)) return 'theme';
+    if (s.href) return ownerFromUrl(s.href);
+    return styleOwner(s.ownerNode);
+}
+function sheetName(s) {
+    const own = s.ownerNode;
+    if (isTheme(s)) return '主题自定义 CSS（' + (window.SillyTavern?.getContext?.().powerUserSettings?.theme || '当前主题') + '）';
+    if (inChat(s)) return '消息里的美化样式';
+    const who = sheetOwner(s);
+    const file = s.href ? decodeURIComponent(s.href.split('/').pop().split('?')[0]) : own?.id ? '#' + own.id
+        : (own?.textContent || '').slice(0, 400).match(/\/\*+\s*([^*\n]{2,24})/)?.[1].trim() || (own?.dataset && Object.keys(own.dataset)[0]) || '没名字的样式';
+    return (who === '?' ? '' : label(who) + ' 的 ') + file;
+}
+// 找出「任何元素换个 class，浏览器就得把一大片重算一遍」的写法
+//   prefix：[class^="x"] / [class*="x"] 当祖先，后面跟 * 或标签 —— 每次换 class 整棵子树作废
+//   has   ：body:has(...) / html:has(...) / #chat:has(...) —— 里面一变外面就要重查
+function splitTop(s, seps) {
+    const out = []; let d = 0, q = null, last = 0;
+    for (let i = 0; i < s.length; i++) {
+        const c = s[i];
+        if (q) { if (c === '\\') i++; else if (c === q) q = null; continue; }
+        if (c === '"' || c === "'") q = c;
+        else if (c === '(' || c === '[') d++;
+        else if (c === ')' || c === ']') d--;
+        else if (!d && seps.includes(c)) { out.push(s.slice(last, i)); last = i + 1; }
+    }
+    out.push(s.slice(last));
+    return out.map(x => x.trim()).filter(Boolean);
+}
+const CLASS_SUBSTR = /\[\s*class\s*[*^$|]=/i;
+function costOf(selector) {
+    for (const one of splitTop(selector, ',')) {
+        const parts = splitTop(one, ' >+~');
+        const last = parts[parts.length - 1] || '';
+        if (parts.length > 1 && CLASS_SUBSTR.test(parts.slice(0, -1).join(' ')) && /^(\*|:is\(\s*\*|:where\(\s*\*|:not\(|[a-z]+[1-6]?(?![\w-]*[.#[]))/i.test(last)) return 'prefix';
+        const hasAt = parts.findIndex(p => p.includes(':has('));
+        if (hasAt >= 0 && (/^(html|body|:root|\*|#chat|#sheld)?:has\(/i.test(parts[hasAt]) || /^(html|body|:root)[^\s]*:has\(/i.test(parts[hasAt]))) return 'has';
+    }
+    return null;
+}
+function* walkRules(list) {
+    for (const r of list) {
+        if (r.selectorText) yield r;
+        if (r.cssRules?.length) yield* walkRules(r.cssRules);
+    }
+}
+function scanSheets() {
+    const out = [], byText = new Map();
+    for (const s of document.styleSheets) {
+        let n;
+        try { if (s.disabled && !muted.sheets.has(s)) continue; n = s.cssRules.length; } catch { continue; } // 跨域的读不到
+        const own = s.ownerNode;
+        if (!n || (s.href || '').includes(SELF_DIR)) continue;
+        const x = { sheet: s, rules: n, owner: sheetOwner(s), chat: inChat(s), prefix: 0, has: 0, ex: '', dup: 1 };
+        for (const { selectorText: t } of walkRules(s.cssRules)) {
+            const c = costOf(t);
+            if (c) { x[c]++; if (!x.ex) x.ex = t.replace(/\s+/g, ' ').slice(0, 110); }
+        }
+        const text = own?.tagName === 'STYLE' && !x.chat ? own.textContent.replace(/\s+/g, ' ').trim() : '';
+        if (text.length > 500) {
+            const first = byText.get(text);
+            if (first) { first.dup++; first.twins.push(s); x.twinOf = first; } else { x.twins = []; byText.set(text, x); }
+        }
+        x.name = sheetName(s);
+        out.push(x);
+    }
+    return out;
+}
+
+// ── 8c. 实测：关掉某份样式，整页重算快了多少 ──
+// 四种都是真会遇到的：外层换 class、里层换 class（展开面板、切状态）、改主题变量、聊天区 / 面板宽度变 1px（弹键盘、拖窗口）
+function makeMeter() {
+    const root = document.documentElement, body = document.body;
+    const inner = document.querySelector('.drawer-content.openDrawer') || document.getElementById('chat') || body;
+    const oldPad = inner.style.paddingInlineEnd, pad = (parseFloat(getComputedStyle(inner).paddingInlineEnd) || 0) + 1; // body 的宽度被酒馆锁死，得动里层
+    let flip = 0;
+    const flush = () => void body.offsetHeight;
+    const timed = fn => { const t = now(); fn(); flush(); return now() - t; };
+    const once = () => {
+        flip++;
+        return [timed(() => root.classList.toggle('tzm-probe')), timed(() => inner.classList.toggle('tzm-probe')),
+            timed(() => root.style.setProperty('--tzm-probe', String(flip))), timed(() => { inner.style.paddingInlineEnd = flip % 2 ? pad + 'px' : oldPad; })];
+    };
+    // 干扰（后台定时器、内存回收）只会让数字变大，所以取最小的一次，比中位数稳
+    const best = a => Math.min(...a);
+    return {
+        measure(n) {
+            flush();
+            const cols = [[], [], [], []];
+            for (let i = 0; i <= n; i++) once().forEach((v, j) => cols[j].push(v));
+            const [cls, inn, vars, layout] = cols.map(best);
+            return { cls, inner: inn, vars, layout, total: cls + inn + vars + layout };
+        },
+        restore() { inner.style.paddingInlineEnd = oldPad; for (const el of [root, inner]) { el.classList.remove('tzm-probe'); if (!el.getAttribute('class')) el.removeAttribute('class'); } root.style.removeProperty('--tzm-probe'); if (!root.getAttribute('style')) root.removeAttribute('style'); },
+    };
+}
+const paint = () => new Promise(r => ORIG.setTimeout(r, 30)); // 让页面喘口气，进度文字才画得出来
+
+let lastCheck = null, lastProbe = null, probeStop = false;
+// deep=false：几秒钟，量可疑的几份；deep=true：再把其余样式和主题的每一段都量一遍
+async function cssProbe(onProgress, deep = false) {
+    if (probing) return lastProbe;
+    closeOp();
+    probing = true; probeStop = false; selfDepth++;
+    quietStart();
+    const calm = new CSSStyleSheet(); // 量的时候不许播过渡动画，不然开关样式会闪颜色
+    calm.replaceSync('*,*::before,*::after{transition:none!important}');
+    const adopted = [...document.adoptedStyleSheets]; // 原值是活数组，必须拷一份
+    const meter = makeMeter();
+    const look = () => { const b = getComputedStyle(document.body), bg = document.getElementById('bg1'); return [b.backgroundColor, b.backgroundImage, b.color, bg ? getComputedStyle(bg).backgroundImage : ''].join('|'); };
+    const lookBefore = look();
+    let result = null;
+    try {
+        onProgress?.('先量一下现在的样子…'); await paint();
+        document.adoptedStyleSheets = [...adopted, calm];
+        const base = meter.measure(3);
+        const runs = base.total > 600 ? 1 : base.total > 150 ? 2 : 3;
+        // 关 → 量 → 开，中间不让页面重画，所以看不到闪
+        const without = (off, on, b0 = meter.measure(runs), n = runs) => { off(); let m; try { m = meter.measure(n); } finally { on(); } return { saved: b0.total - m.total, m, b0 }; };
+        const scan = scanSheets().filter(x => !muted.sheets.has(x.sheet));
+        const groups = [];
+        for (const x of scan) {
+            if (x.chat || x.twinOf) continue;
+            const mine = [x, ...scan.filter(y => y.twinOf === x)];
+            groups.push({ kind: isTheme(x.sheet) ? 'theme' : 'sheet', name: x.name, owner: x.owner, sheets: mine.map(y => y.sheet), rules: x.rules * mine.length, dup: mine.length, prefix: x.prefix, has: x.has, ex: x.ex });
+        }
+        const chatSheets = scan.filter(x => x.chat);
+        if (chatSheets.length) groups.push({ kind: 'mes', name: `消息里的美化样式（${chatSheets.length} 份）`, owner: 'thmsg', sheets: chatSheets.map(x => x.sheet), rules: chatSheets.reduce((a, x) => a + x.rules, 0), dup: 1, prefix: chatSheets.reduce((a, x) => a + x.prefix, 0), has: chatSheets.reduce((a, x) => a + x.has, 0), ex: chatSheets.find(x => x.ex)?.ex || '' });
+        const isCore = g => g.owner === 'st' || g.owner.startsWith('lib:'); // 酒馆自带的，量出来也没法动
+        const suspicious = g => g.kind !== 'sheet' || g.dup > 1 || g.prefix || g.has || g.rules >= 100;
+        const todo = groups.filter(g => !isCore(g) && (suspicious(g) || (deep && g.rules >= 20)))
+            .sort((a, b) => (b.prefix + b.has * 0.5 + b.dup * 2) - (a.prefix + a.has * 0.5 + a.dup * 2) || b.rules - a.rules).slice(0, deep ? 60 : 40);
+        const floor = Math.max(15, base.total * 0.1), t0 = now();
+        const offOn = (list, b0, n) => { const ss = list.flatMap(g => g.sheets); return without(() => ss.forEach(s => { s.disabled = true; }), () => ss.forEach(s => { s.disabled = false; }), b0, n); };
+        const late = () => probeStop || (!deep && now() - t0 > 15000);
+        // 像是嫌疑的再量两遍取最小：一次量出来的几十毫秒常常只是抖动，别冤枉人
+        const judge = async (g, m) => { for (let k = 0; k < 2 && m.saved > floor; k++) { await paint(); const n = offOn([g]); if (n.saved < m.saved) m = n; } Object.assign(g, m); };
+        let allOff = null, tried = 0;
+        // 快查：整组一起关，省不了多少就整组放过；省得多才对半拆开往下找
+        const hunt = async list => {
+            if (!list.length || late()) return;
+            onProgress?.(`找是哪份样式慢…（第 ${++tried} 步）`); await paint();
+            const m = offOn(list, base, 1); // 分组只是粗筛，直接拿开头那次当对照，省一半时间；真像嫌疑的下面会重新成对量
+            if (list.length === todo.length) allOff = { saved: m.saved, n: list.length };
+            if (m.saved <= floor) { if (list.length === 1) Object.assign(list[0], m); return; }
+            if (list.length === 1) return judge(list[0], offOn(list));
+            const half = list.length >> 1;
+            await hunt(list.slice(0, half)); await hunt(list.slice(half));
+        };
+        if (!deep) await hunt(todo);
+        else for (const [i, g] of todo.entries()) {
+            if (late()) break;
+            onProgress?.(`轮流关掉样式再量 ${i + 1}/${todo.length}…`); await paint();
+            await judge(g, offOn([g]));
+        }
+        const chat = document.getElementById('chat');
+        let chatHide = null;
+        if (chat && !probeStop) {
+            onProgress?.('把聊天区藏起来量一次…'); await paint();
+            const d = chat.style.display, top = chat.scrollTop;
+            chatHide = without(() => { chat.style.display = 'none'; }, () => { chat.style.display = d; chat.scrollTop = top; }, deep ? undefined : base);
+            chatHide.els = chat.getElementsByTagName('*').length; chatHide.mes = chat.querySelectorAll('.mes').length;
+        }
+        // 打开着的面板（世界书、预设……）藏起来能省多少
+        let panelHide = null;
+        const drawer = document.querySelector('.drawer-content.openDrawer');
+        if (drawer && !probeStop) {
+            onProgress?.('把打开的面板藏起来量一次…'); await paint();
+            const d = drawer.style.display, tops = [drawer, ...drawer.querySelectorAll('*')].filter(e => e.scrollTop).map(e => [e, e.scrollTop]);
+            panelHide = without(() => drawer.style.setProperty('display', 'none', 'important'), () => { drawer.style.display = d; for (const [e, y] of tops) e.scrollTop = y; }, deep ? undefined : base);
+            panelHide.els = drawer.getElementsByTagName('*').length; panelHide.name = DRAWER_ZH[drawer.id] || drawer.id;
+        }
+        result = { at: zhTime(Date.now()), nodes: document.getElementsByTagName('*').length, base, deep, stopped: probeStop, chatHide, panelHide, allOff,
+            panel: document.querySelector('.drawer-content.openDrawer')?.id || '', sheets: groups.filter(g => g.m).sort((a, b) => b.saved - a.saved), sections: [] };
+        for (const g of result.sheets) if (g.kind !== 'mes') g.name = sheetName(g.sheets[0]); // 插件的显示名是后来才取到的
+        if (deep && !probeStop) result.sections = await probeTheme(without, adopted, calm, base, onProgress);
+        result.stopped = probeStop;
+        return lastProbe = result;
+    } finally {
+        document.adoptedStyleSheets = [...adopted, calm];
+        meter.restore(); void document.body.offsetHeight;
+        document.adoptedStyleSheets = adopted; void document.body.offsetHeight;
+        if (result) result.restoreOk = look() === lookBefore;
+        quietEnd();
+        selfDepth--; probing = false;
+    }
+}
+// 主题 CSS 逐段：段名来自 /* 世界书条目 */ 这种注释
+function splitCss(text) {
+    const blocks = []; let depth = 0, start = 0, inC = false, inS = null;
+    for (let i = 0; i < text.length; i++) {
+        const c = text[i], n = text[i + 1];
+        if (inC) { if (c === '*' && n === '/') { inC = false; i++; } continue; }
+        if (inS) { if (c === '\\') { i++; continue; } if (c === inS) inS = null; continue; }
+        if (c === '/' && n === '*') { inC = true; i++; continue; }
+        if (c === '"' || c === "'") { inS = c; continue; }
+        if (c === '{') depth++;
+        if (c === '}') { depth--; if (depth === 0) { blocks.push(text.slice(start, i + 1)); start = i + 1; } }
+    }
+    const groups = []; let g = null;
+    for (const b of blocks) {
+        const m = b.match(/^\s*\/\*[\s*=─━-]*([^*\n]{1,40})/);
+        if (m || !g) { g = { name: m ? m[1].replace(/[：:。，,=─━].*$/, '').trim() || '无标题' : '开头', css: '' }; groups.push(g); }
+        g.css += b;
+    }
+    return groups;
+}
+async function probeTheme(without, adopted, calm, base, onProgress) {
+    const custom = document.getElementById('custom-style'), sheet = custom?.sheet;
+    if (!sheet || custom.textContent.length < 2000) return [];
+    const groups = splitCss(custom.textContent);
+    const full = new CSSStyleSheet(), part = new CSSStyleSheet();
+    full.replaceSync(groups.map(g => g.css).join('\n'));
+    const one = async (skip, name, i, n) => {
+        onProgress?.(`细查主题 CSS ${i}/${n}…`); await paint();
+        part.replaceSync(groups.filter(g => !skip.includes(g)).map(g => g.css).join('\n'));
+        sheet.disabled = true; document.adoptedStyleSheets = [...adopted, full, calm];
+        try { return { name, groups: skip, ...without(() => { document.adoptedStyleSheets = [...adopted, part, calm]; }, () => {}) }; }
+        finally { document.adoptedStyleSheets = [...adopted, calm]; sheet.disabled = false; }
+    };
+    // 段太多先分成 12 组，再展开最慢的那组
+    const size = Math.max(1, Math.ceil(groups.length / 12)), chunks = [];
+    for (let i = 0; i < groups.length; i += size) chunks.push(groups.slice(i, i + size));
+    let rough = [];
+    for (const [i, c] of chunks.entries()) { if (probeStop) break; rough.push(await one(c, c.map(g => g.name).join(' / '), i + 1, chunks.length)); }
+    rough.sort((a, b) => b.saved - a.saved);
+    const worst = rough[0];
+    if (worst?.groups.length > 1 && worst.saved > base.total * 0.15) {
+        const fine = [];
+        for (const [i, g] of worst.groups.entries()) { if (probeStop) break; fine.push(await one([g], g.name, i + 1, worst.groups.length)); }
+        if (fine.length) rough = [...fine, ...rough.slice(1)].sort((a, b) => b.saved - a.saved);
+    }
+    return rough.map(({ groups: _, ...x }) => x);
+}
+// 只量一次总数（临时关掉某样东西之后，看变成多少）
+function quickTotal() {
+    probing = true; selfDepth++; quietStart();
+    const meter = makeMeter();
+    try { return meter.measure(1).total; } finally { meter.restore(); quietEnd(); selfDepth--; probing = false; }
+}
+// 临时关掉 / 恢复一组样式表
+function muteSheets(sheets, off) {
+    for (const s of sheets) { try { s.disabled = off; } catch {} off ? muted.sheets.add(s) : muted.sheets.delete(s); }
+}
+
+// 世界书每页条数：拨的是酒馆自己的下拉框，和手动选一样会记住
+function setWiPerPage(n) {
+    const box = document.querySelector('#world_info_pagination .J-paginationjs-size-select');
+    if (!box || ![...box.options].some(o => o.value === String(n))) return false;
+    box.value = String(n);
+    box.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+}
+const wiPerPage = () => Number(document.querySelector('#world_info_pagination .J-paginationjs-size-select')?.value) || 0;
+
+async function saveToServer(text, tag = 'report') {
+    const ctx = window.SillyTavern?.getContext?.();
+    const d = new Date(), pad = n => String(n).padStart(2, '0');
+    const name = `tingzhenmiao-${tag}-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.md`;
+    const bytes = new TextEncoder().encode(text);
+    let bin = ''; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    const headers = ctx?.getRequestHeaders?.() || { 'Content-Type': 'application/json' };
+    const r = await fetch('/api/files/upload', { method: 'POST', headers, body: JSON.stringify({ name, data: btoa(bin) }) });
+    if (!r.ok) throw new Error('酒馆拒绝了上传：' + r.status + ' ' + (await r.text()).slice(0, 80));
+    return (await r.json()).path || name;
+}
+
+// ════════════════ 9. 下结论 ════════════════
+const nameOf = k => k.startsWith('early:') ? '更早注册的酒馆事件监听（' + k.slice(6) + '）' : k === 'theme' ? '主题' : label(k);
+const isBrowser = k => k.startsWith('browser:');
+
 function rowsLf(op) {
     const m = new Map();
     for (const [k, ms] of op.lf) {
-        const forced = k.endsWith('#forced');
-        const base = forced ? k.slice(0, -7) : k;
+        const forced = k.endsWith('#forced'), base = forced ? k.slice(0, -7) : k;
         const r = m.get(base) || { k: base, ms: 0, forced: 0 };
         if (forced) r.forced += ms; else r.ms += ms;
         m.set(base, r);
@@ -984,18 +1262,13 @@ function rowsLf(op) {
 function rowsCb(op) {
     return [...op.cb].map(([k, v]) => { const [who, kind] = k.split('|'); return { who, kind, ...v }; }).sort((a, b) => b.ms - a.ms);
 }
-const nameOf = k => k.startsWith('early:') ? '更早注册的酒馆事件监听（' + k.slice(6) + '）' : label(k);
-const ownerOfCb = nameOf;
-const fmt = ms => ms >= 1000 ? (ms / 1000).toFixed(1) + ' 秒' : Math.round(ms) + ' 毫秒';
-const fmtS = ms => (ms / 1000).toFixed(ms >= 10000 ? 0 : 1) + ' 秒';
-
 // 种类换成人话
 function plainKind(kind) {
     let m;
-    if (kind === '页面观察器') return '盯着页面变化（页面一变它就跑一次）';
+    if (kind === '页面观察器') return '盯着页面变化（页面一变就跑）';
     if (kind === '尺寸观察器') return '盯着元素尺寸变化';
     if (kind === '可见性观察器') return '盯着元素有没有滚进屏幕';
-    if ((m = kind.match(/^循环定时器（每 (\d+)ms）$/))) return `每 ${m[1]} 毫秒跑一次的循环`;
+    if ((m = kind.match(/^循环定时器（每 (\d+)ms）$/))) return `每 ${m[1] >= 1000 ? +(m[1] / 1000).toFixed(1) + ' 秒' : m[1] + ' 毫秒'}跑一次的循环`;
     if (kind === '延时回调') return '延时任务';
     if (kind === '动画帧回调') return '每帧都跑的动画循环';
     if ((m = kind.match(/^事件监听·(.+)$/))) return ({ click: '点击处理', scroll: '滚动处理', wheel: '滚轮处理', input: '输入处理', keydown: '按键处理', keyup: '按键处理', mousemove: '鼠标移动处理', pointermove: '指针移动处理', touchmove: '手指滑动处理', resize: '窗口尺寸变化处理', message: '跨页面消息处理' })[m[1]] || m[1] + ' 事件处理';
@@ -1003,77 +1276,134 @@ function plainKind(kind) {
     return kind;
 }
 
-// 「谁的锅」：长帧归因和回调计时合在一起，每个来源取两者中较大的（两者有重叠，不能相加）
+// 一笔账里「谁的锅」：只看感觉得到的那几下，份额加起来就是等待时间
 function culprits(op) {
-    const m = new Map();
-    const get = k => { let c = m.get(k); if (!c) m.set(k, c = { k, lf: 0, forced: 0, cb: 0, kinds: [] }); return c; };
-    for (const r of rowsLf(op)) { const c = get(r.k); c.lf += r.ms; c.forced += r.forced; }
-    for (const r of rowsCb(op)) { const c = get(r.who); c.cb += r.ms; c.kinds.push(r); }
-    return [...m.values()].map(c => ({ ...c, score: Math.max(c.lf + c.forced, c.cb) }))
-        .filter(c => c.score >= 15).sort((a, b) => b.score - a.score);
+    let rows = [...op.blame].map(([k, ms]) => ({ k, ms }));
+    // 只有「点下去等了很久」、没有长卡顿的：退回用最长那一下的构成
+    if (!rows.length && worth(op) && op.worst) { let s = 0; for (const v of op.worst.parts.values()) s += v; rows = [...op.worst.parts].map(([k, v]) => ({ k, ms: feltMs(op) * v / (s || 1) })); }
+    const lf = new Map(rowsLf(op).map(r => [r.k, r]));
+    const total = rows.reduce((s, r) => s + r.ms, 0) || 1;
+    return rows.filter(r => r.k !== 'self').map(r => ({ ...r, pct: Math.round(r.ms / total * 100), forced: lf.get(r.k)?.forced || 0, lf: lf.get(r.k)?.total || 0,
+        kinds: rowsCb(op).filter(c => c.who === r.k).sort((a, b) => b.max - a.max) })).filter(r => r.pct >= 5).sort((a, b) => b.ms - a.ms);
 }
 function explain(c) {
     switch (c.k) {
-        case 'browser:style': return '浏览器在重新计算样式、重新排版页面。页面越长、主题 CSS 越复杂，越久。';
-        case 'browser:font': return '新字体加载好了，浏览器把整页文字重新排了一遍。字体越大、页面越长，越久。';
-        case 'browser:css': return '样式表变了（换主题，或某个脚本改了样式），浏览器整页重新计算。';
-        case 'browser:other': return '浏览器内部的工作，说不清是谁。常见原因：内嵌页面的定时器引起整页排版、内存回收、页面太长。';
-        case 'tiny': return '很多每次不到 0.05 毫秒的小任务加起来，单个不值得追查。';
+        case 'browser:style': return '浏览器在重算样式、重新排版。页面元素越多、主题或插件的 CSS 写得越重，越久。';
+        case 'browser:font': return '新字体加载好了，整页文字重新排了一遍。';
+        case 'browser:css': return '样式表变了（换主题，或脚本改了样式），整页重新计算。';
+        case 'browser:other': return stallSource === 'loaf' ? '浏览器内部的工作。常见的是内嵌页面的定时器引起整页排版、解析 HTML、内存回收。' : '这个浏览器不告诉我们细节，只知道卡了多久。';
+        case 'st': case 'theme': break;
     }
-    const parts = c.kinds.slice(0, 2).map(r => `${plainKind(r.kind)}，${r.n} 次共 ${fmt(r.ms)}${r.n > 1 && r.max >= 30 ? `（最慢一次 ${fmt(r.max)}）` : ''}`);
-    if (!parts.length && c.lf) parts.push(`在卡住的瞬间里运行了 ${fmt(c.lf + c.forced)}`);
-    if (c.forced > 30 && c.forced >= (c.lf + c.forced) * 0.3) parts.push(`其中 ${fmt(c.forced)} 是它改完页面又马上读尺寸，逼浏览器一遍遍重新排版（写法问题）`);
-    return parts.join('；') + '。';
+    if (c.k.startsWith('lib:')) return '公共库在干活，是谁叫它做的看不出来。';
+    const parts = [];
+    const top = c.kinds?.find(r => r.max >= 30);
+    if (top) parts.push(`${plainKind(top.kind)}，最慢一次 ${fmt(top.max)}`);
+    if (c.forced > 30 && c.forced >= c.lf * 0.3) parts.push('改完页面又马上读尺寸，逼浏览器一遍遍重排');
+    return parts.length ? parts.join('；') + '。' : '卡住的时候是它的代码在跑。';
 }
-function advice(c) {
-    const k = c.k;
-    if (k.startsWith('tp:') || k.startsWith('core:')) return '想确认的话：在扩展里暂时停用它，再做一遍同样的操作，看还卡不卡。';
-    if (k.startsWith('th:')) return '想确认的话：在酒馆助手里暂时关掉这个脚本，再做一遍对比。';
-    if (k === 'thmsg') return '是消息里的美化 / 前端卡在跑。可以暂时关掉相关正则美化对比。';
-    if (k === 'browser:style' || k === 'browser:css') return '停在这个界面，去「体检」点「查 CSS」，能查出是哪段样式拖慢的；或者换成酒馆默认主题再做一遍对比。';
+function advice(k) {
+    if (k.startsWith('tp:') || k.startsWith('core:')) return '在扩展里暂时停用它，刷新，再做一遍同样的事对比。';
+    if (k.startsWith('th:')) return '在酒馆助手里暂时关掉这个脚本，再做一遍对比。';
+    if (k === 'thmsg') return '暂时关掉相关的正则美化，再做一遍对比。';
+    if (k === 'browser:style' || k === 'browser:css') return '停在卡的那个界面，点「结论」里的「听一听」，会找出是哪份样式。';
     if (k === 'browser:font') return '换回默认字体再做一遍对比。';
-    if (k === 'browser:other') return '看看下面还有没有「每隔几毫秒跑一次」的东西，它最可疑。';
-    if (k.startsWith('early:') || k === 'st') return '这是酒馆本体或较早加载的代码，通常不是元凶；先看排在它后面的插件。';
     return '';
 }
 function verdict(op) {
-    const stuck = op.blockMs, longest = op.longest, felt = op.felt || 0;
-    const cs = culprits(op).filter(c => c.k !== 'self');
-    const total = cs.reduce((s, c) => s + c.score, 0) || 1;
-    const top = cs[0];
-    const blame = top ? `主要是「${nameOf(top.k)}」（约 ${Math.round(top.score / total * 100)}%）。` : '';
-    if (longest < FELT_MS && stuck < FELT_MS)
-        return { level: 'ok', head: '不卡', text: '没有感觉得到的卡顿' + (longest >= 50 ? `（最长一下 ${fmt(longest)}，感觉不到）` : '') + '。' };
-    const level = longest >= 1000 || stuck >= 3000 ? 'bad' : 'warn';
-    const head = longest >= FELT_MS ? `最长卡 ${fmtS(longest)}` : `零碎卡 ${fmtS(stuck)}`;
-    const text = (felt ? `明显卡了 ${felt} 下（每下超过 0.2 秒），最长一下 ${fmtS(longest)}；` : `没有单下超过 0.2 秒的，但小卡顿多；`)
-        + `合起来大约 ${fmtS(stuck)} 点不动。` + blame;
-    return { level, head, text };
+    const f = feltMs(op);
+    if (f < FELT_MS) return { level: 'ok', head: '不卡', text: '没有感觉得到的卡顿。' };
+    const byWait = op.wait >= op.longest;
+    const top = culprits(op)[0];
+    return { level: f >= 1000 ? 'bad' : 'warn', head: (byWait ? '等了 ' : '卡了 ') + fmtS(f),
+        text: (byWait ? `点下去等了 ${fmtS(f)}，画面才有反应` : `中途最长一下 ${fmtS(f)} 点不动`) + (op.felt > 1 ? `，这样的停顿一共 ${op.felt} 下` : '') + '。'
+            + (top ? `${top.pct}% 的时间花在「${nameOf(top.k)}」。` : '') };
 }
-const worth = o => o.longest >= FELT_MS || o.blockMs >= FELT_MS;
-// 兼容报告里的旧称呼
-function diagnose(op) { const v = verdict(op); return [v.text]; }
+
+// ── 结论页：把账本、闲时负载、样式实测合成几条「该动哪里」 ──
+// 每条 { id, score 毫秒级别的轻重, level, title, why, how, act }，act = { on 是否已临时关掉, off() , undo() }
+function findings() {
+    const out = [];
+    const p = lastProbe, c = lastCheck;
+    // 1. 样式：实测能省下来的
+    if (p) {
+        const floor = Math.max(15, p.base.total * 0.1);
+        for (const g of p.sheets) {
+            const live = g.sheets.filter(s => s.ownerNode?.isConnected || s.href);
+            const isOff = live.length > 0 && live.every(s => muted.sheets.has(s));
+            if (g.saved < floor && !isOff) continue;
+            const reasons = [];
+            if (g.dup > 1) reasons.push(`一模一样的样式塞了 ${g.dup} 份，浏览器每份都要算`);
+            if (g.prefix) reasons.push(`有 ${g.prefix} 条「按 class 前缀匹配 + 后代全选」的规则：任何元素换个 class，都要把它里面整片重算`);
+            if (g.has) reasons.push(`有 ${g.has} 条大范围的 :has()：里面一变，外面就要重查`);
+            if (!reasons.length) reasons.push(`共 ${g.rules} 条规则`);
+            out.push({ id: 'css:' + g.name, score: g.saved, level: g.saved > 200 ? 'bad' : 'warn',
+                title: `${g.name}：拖慢 ${fmt(g.saved)}`,
+                why: `整页重算一次要 ${fmt(g.b0.total)}，关掉它是 ${fmt(g.m.total)}。${reasons.join('；')}。`,
+                how: g.kind === 'theme' ? (p.sections.length ? '下面「体检」里有是主题的哪一段。' : '去「体检」点「细查主题」，能查到是哪一段。') : g.kind === 'mes' ? '来自消息里的正则美化 / 前端卡，少加载几条消息也会轻。' : '把这条发给样式的作者，' + (g.dup > 1 ? '让它只注入一次。' : g.prefix ? '建议换成给自己的元素打固定标记再匹配。' : '请他精简。'),
+                tech: g.ex, act: { on: isOff, off: () => muteSheets(live, true), undo: () => muteSheets(live, false), measure: true } });
+        }
+        const alone = p.sheets.reduce((s, g) => s + Math.max(0, g.saved || 0), 0);
+        if (p.allOff?.n > 1 && p.allOff.saved > Math.max(40, p.base.total * 0.35) && alone < p.allOff.saved * 0.5) out.push({ id: 'spread', score: p.allOff.saved * 0.8, level: 'warn', title: `${p.allOff.n} 份插件和主题样式，加起来拖慢 ${fmt(p.allOff.saved)}`,
+            why: '没有哪一份特别重，是积少成多。', how: '停用几个平时不用的扩展，最见效。' });
+        const ch = p.chatHide;
+        if (ch && (ch.mes > 30 || ch.els > 4000) && ch.saved > Math.max(60, p.base.total * 0.35)) out.push({ id: 'chat', score: ch.saved * 0.8, level: ch.saved > 300 ? 'bad' : 'warn', title: `聊天区太长：${ch.mes} 条消息、${ch.els} 个元素`,
+            why: `藏起聊天区，整页重算能省 ${fmt(ch.saved)}。`, how: '用户设置里把「要加载的消息数」调小（比如 30），更早的往上翻时再加载。' });
+    }
+    // 2. 账本：让你等过的
+    const sus = new Map();
+    for (const op of ops) for (const x of culprits(op)) {
+        if (isBrowser(x.k)) continue;
+        let s = sus.get(x.k);
+        if (!s) sus.set(x.k, s = { k: x.k, ms: 0, n: 0, top: null, max: 0 });
+        s.ms += x.ms; s.n++;
+        if (x.ms > s.max) { s.max = x.ms; s.top = x; s.op = op; }
+    }
+    for (const s of sus.values()) {
+        if (s.max < 100 || s.k === '?' || s.k === 'st' || s.k.startsWith('lib:') || s.k.startsWith('early:')) continue; // 酒馆本体的没法动，账本里看得到
+        out.push({ id: 'who:' + s.k, score: s.max, level: s.max >= 500 ? 'bad' : 'warn', title: `${nameOf(s.k)}：一次操作里拖了你 ${fmtS(s.max)}`,
+            why: `${s.op.kind === '后台' ? '没在操作的时候' : `「${s.op.name}」的时候`}。${explain(s.top)}${s.n > 1 ? `一共拖慢过 ${s.n} 次操作。` : ''}`, how: advice(s.k), opId: s.op.id });
+    }
+    // 3. 闲着也在忙：定时器可以当场暂停
+    const idle = idleLoad();
+    if (idle.wall > 15000) for (const r of idle.rows) {
+        const off = muted.timers.has(r.k);
+        if (r.pct < 3) continue;
+        const kinds = [...r.kinds].sort((a, b) => b[1].ms - a[1].ms);
+        const hasTimer = kinds.some(([k]) => k.startsWith('循环定时器'));
+        out.push({ id: 'idle:' + r.k, score: r.pct * 12, level: r.pct >= 15 ? 'bad' : 'warn', title: `${nameOf(r.k)}：你没在操作，它也占着 ${r.pct.toFixed(0)}%`,
+            why: `${plainKind(kinds[0][0])}，平均每分钟 ${Math.round(kinds[0][1].n / idle.wall * 60000)} 次。费电、风扇转，也会让别的操作变慢。`, how: advice(r.k),
+            act: hasTimer ? { on: off, off: () => muted.timers.add(r.k), undo: () => muted.timers.delete(r.k), what: '定时器' } : null });
+    }
+    for (const k of muted.timers) if (!out.some(x => x.id === 'idle:' + k)) out.push({ id: 'idle:' + k, score: 1, level: 'ok', title: `${nameOf(k)}：定时器已暂停`, why: '刷新页面就恢复。', how: '', act: { on: true, undo: () => muted.timers.delete(k), what: '定时器' } });
+    if (idle.stuckPct > 20) out.push({ id: 'idlestuck', score: idle.stuckPct * 6, level: 'bad', title: `没在操作时，也有 ${idle.stuckPct.toFixed(0)}% 的时间点不动`,
+        why: '有定时器在不停地引起整页排版。每次排版越慢（见样式那几条），越严重。', how: p ? '先处理上面排最前的样式，再看还剩多少。' : '点「听一听」，看整页重算一次要多久。' });
+    // 4. 页面底子
+    if (c) {
+        const ph = p?.panelHide, wi = c.wiEntries > 50;
+        if (ph && !wi && ph.els > 2000 && ph.saved > Math.max(60, p.base.total * 0.25)) out.push({ id: 'panel', score: ph.saved, level: ph.saved > 200 ? 'bad' : 'warn', title: `「${ph.name}」面板本身很重：${ph.els} 个元素`, why: `开着它，整页重算多花 ${fmt(ph.saved)}。`, how: '用完就收起来；里面能分页、能折叠的尽量折叠。' });
+        const wiCost = wi && ph?.name === '世界书' && ph.saved > 30 ? ph.saved : 0;
+        if (wi) out.push({ id: 'wi', score: wiCost || c.wiEntries * 1.5, level: wiCost > 200 ? 'bad' : 'warn', title: `世界书一页摊开了 ${c.wiEntries} 个条目`, why: '每个条目都是一整套输入框，全部同时在页面上。' + (wiCost ? `开着它，整页重算多花 ${fmt(wiCost)}（一共 ${fmt(p.base.total)}）。` : ''), how: '改成每页 25 条，翻页看。这是酒馆自己的设置，会记住。',
+            fix: wiPerPage() > 25 ? { text: '改成每页 25 条', run: () => { const old = wiPerPage(); return setWiPerPage(25) && old; }, back: old => setWiPerPage(old), backText: '改回去' } : null });
+        const bad = c.anims.filter(a => a.infinite && !a.cheap);
+        if (bad.length) out.push({ id: 'anim', score: 40, level: 'warn', title: `${bad.reduce((s, a) => s + a.n, 0)} 个停不下来的动画`, why: '动的是 ' + [...new Set(bad.map(a => a.props))].slice(0, 3).join('、') + '，每一帧都要重画，风扇转多半有它。', how: '来自主题或美化：' + bad.slice(0, 3).map(a => a.k).join('；') });
+        if (c.blur >= 8) out.push({ id: 'blur', score: c.blur * 4, level: 'warn', title: `看得见的毛玻璃有 ${c.blur} 处`, why: '毛玻璃很吃显卡，滚动时尤其明显。', how: '用户设置里打开「禁用模糊效果」对比一下。' });
+        if (c.heap > 1200) out.push({ id: 'heap', score: 150, level: 'warn', title: `脚本内存用了 ${c.heap} MB`, why: '手机上到这个量，系统可能直接把页面杀掉重载。', how: '刷新一次能放掉；反复涨回来就是有脚本在漏。' });
+    }
+    // 刚量过的这个界面每动一下都要付一次钱，排在「某次操作卡过」前面
+    for (const f of out) if (/^(css:|chat$|panel$|wi$)/.test(f.id)) f.score *= 2;
+    return out.sort((a, b) => b.score - a.score);
+}
 
 // ════════════════ 10. 导出 ════════════════
 function opMarkdown(op) {
-    const dur = ((op.t1 || now()) - op.t0);
-    const v = verdict(op);
-    const L = [];
-    L.push(`### ${new Date(op.wall).toLocaleTimeString()} ${op.name}｜${v.head}`);
-    L.push(`持续 ${fmtS(dur)}。${v.text}`);
+    const v = verdict(op), L = [];
+    L.push(`### ${zhTime(op.wall)} ${op.name}｜${v.head}`, `持续 ${fmtS((op.t1 || now()) - op.t0)}。${v.text}`);
+    const cmp = compare(op); if (cmp) L.push(cmp.text);
     const cs = culprits(op);
-    if (cs.length) {
-        L.push('', '谁的锅：');
-        for (const c of cs.slice(0, 6)) L.push(`- **${nameOf(c.k)}** 约 ${fmt(c.score)}：${explain(c)}`);
-    }
-    if (op.notes.length) {
-        L.push('', '发生了什么：');
-        for (const n of op.notes.slice(0, 30)) L.push(`- +${fmtS(n.t)} ${n.text}`);
-    }
-    // 技术细节（给帮忙看的人）
+    if (cs.length) { L.push('', '谁的锅：'); for (const c of cs.slice(0, 6)) L.push(`- **${nameOf(c.k)}** ${c.pct}%（${fmt(c.ms)}）：${explain(c)}`); }
+    if (op.notes.length) { L.push('', '发生了什么：'); for (const n of op.notes.slice(0, 30)) L.push(`- +${fmtS(n.t)} ${n.text}`); }
     const lf = rowsLf(op), cb = rowsCb(op).filter(r => r.ms >= 1);
-    L.push('', `<details><summary>技术细节</summary>`, '',
-        `长帧 ${op.frames} 个共 ${fmt(op.frameMs)}（最长 ${fmt(op.longest)}，阻塞 ${fmt(op.blockMs)}）；回调自身时间合计 ${fmt(totalCb(op))}`);
+    L.push('', '<details><summary>技术细节</summary>', '', `长帧 ${op.frames} 个共 ${fmt(op.frameMs)}（阻塞 ${fmt(op.blockMs)}，单帧最长点不动 ${fmt(op.longest)}，输入到画面 ${fmt(op.wait)}）；回调自身合计 ${fmt(totalCb(op))}`);
     if (lf.length) { L.push('', '| 长帧归因 | 执行 | 强制排版 |', '|---|---|---|'); for (const r of lf.slice(0, 12)) L.push(`| ${label(r.k)} | ${fmt(r.ms)} | ${r.forced ? fmt(r.forced) : ''} |`); }
     if (cb.length) { L.push('', '| 回调来源 | 种类 | 次数 | 自身合计 | 最长 |', '|---|---|---|---|---|'); for (const r of cb.slice(0, 20)) L.push(`| ${nameOf(r.who)} | ${r.kind} | ${r.n} | ${fmt(r.ms)} | ${fmt(r.max)} |`); }
     if (op.heavy.length) { L.push(''); for (const h of op.heavy.slice(0, 5)) L.push(`- ${fmt(h.ms)}${h.n > 1 ? `（${h.n} 次）` : ''}${h.forced ? `（强制排版 ${fmt(h.forced)}）` : ''} ${label(h.who)}｜${h.invoker}｜${h.fn || '匿名'}｜${h.src}${h.pos >= 0 ? ':' + h.pos : ''}`); }
@@ -1081,57 +1411,90 @@ function opMarkdown(op) {
     return L.join('\n');
 }
 function checkMarkdown(c) {
-    return ['## 体检', `- 页面元素 ${c.nodes}，聊天消息 ${c.mes} 条，内嵌页面 ${c.iframes} 个${c.thScripts.length ? '（酒馆助手脚本：' + c.thScripts.join('、') + '）' : ''}`,
-        `- 元素分布：${(c.regions || []).map(x => `${x.name} ${x.n}${x.open ? '' : '（关着）'}`).join('、')}${c.wiEntries ? `；世界书当前页 ${c.wiEntries} 个条目` : ''}`,
+    return ['## 页面底子', `- 页面元素 ${c.nodes}，聊天消息 ${c.mes} 条，内嵌页面 ${c.iframes} 个${c.thScripts.length ? '（酒馆助手脚本：' + c.thScripts.join('、') + '）' : ''}`,
+        `- 元素分布：${c.regions.map(x => `${x.name} ${x.n}${x.open ? '' : '（关着）'}`).join('、')}${c.wiEntries ? `；世界书当前页 ${c.wiEntries} 个条目` : ''}`,
         `- CSS 规则 ${c.cssRules} 条，@font-face ${c.fontFaceRules} 条；最大：${c.bigSheets.map(s => s.name + '(' + s.n + ')').join('、')}`,
-        `- 字体：登记 ${c.fontsTotal}，已加载 ${c.fontsLoaded}`,
-        `- 毛玻璃 ${c.blur} 处，滤镜 ${c.filter} 处，正在播放的动画 ${c.animTotal} 个${c.heap != null ? `，脚本内存 ${c.heap} MB` : ''}`,
+        `- 字体：登记 ${c.fontsTotal}，已加载 ${c.fontsLoaded}；看得见的毛玻璃 ${c.blur} 处；播放中的动画 ${c.animTotal} 个${c.heap != null ? `；脚本内存 ${c.heap} MB` : ''}`,
         ...c.anims.slice(0, 6).map(a => `  - 动画 ${a.infinite ? '♾ ' : ''}${a.k} × ${a.n}${a.props ? '（' + a.props + '）' : ''}`),
-        `- 一直开着的「盯页面」观察器：${c.observers.map(([k, n]) => label(k) + '×' + n).join('、') || '无'}`,
-        `- 一直在跑的循环定时器：${c.intervals.map(([k, n]) => label(k) + '×' + n).join('、') || '无'}`, ''].join('\n');
+        `- 盯页面的观察器：${c.observers.map(([k, n]) => label(k) + '×' + n).join('、') || '无'}`,
+        `- 循环定时器：${c.intervals.map(([k, n]) => label(k) + '×' + n).join('、') || '无'}`, ''].join('\n');
+}
+function probeMarkdown(p) {
+    const m = x => `外层换 class ${fmt(x.cls)}、里层换 class ${fmt(x.inner)}、改变量 ${fmt(x.vars)}、宽度变 1px ${fmt(x.layout)}`;
+    const L = [`## 样式实测（${p.at}，元素 ${p.nodes} 个${p.panel ? '，开着 ' + p.panel : ''}${p.stopped ? '，中途停了' : ''}${p.restoreOk === false ? '；⚠️ 量完后样式和之前不完全一样' : ''}）`, `整页重算一次：${fmt(p.base.total)}（${m(p.base)}）`];
+    for (const g of p.sheets.filter(x => x.saved > 5).slice(0, 10)) L.push(`- ${g.name}（${g.rules} 条规则${g.dup > 1 ? `，重复 ${g.dup} 份` : ''}${g.prefix ? `，class 前缀+后代全选 ${g.prefix} 条` : ''}${g.has ? `，大范围 :has ${g.has} 条` : ''}）：关掉省 ${fmt(g.saved)} → ${m(g.m)}${g.ex ? `；例：\`${g.ex}\`` : ''}`);
+    if (p.chatHide) L.push(`- 藏起聊天区（${p.chatHide.mes} 条消息，${p.chatHide.els} 个元素）：省 ${fmt(p.chatHide.saved)}`);
+    if (p.panelHide) L.push(`- 藏起「${p.panelHide.name}」面板（${p.panelHide.els} 个元素）：省 ${fmt(p.panelHide.saved)}`);
+    const sec = p.sections.filter(x => x.saved > 5).slice(0, 8);
+    if (sec.length) { L.push('', '主题 CSS 去掉哪一段能省多少：'); for (const x of sec) L.push(`- 「${x.name}」：省 ${fmt(x.saved)} → ${m(x.m)}`); }
+    return L.join('\n') + '\n';
+}
+function idleMarkdown() {
+    const i = idleLoad();
+    if (!i.wall) return '';
+    return [`## 没在操作时（最近 ${fmtS(i.wall)}）`, `点不动的时间占 ${i.stuckPct.toFixed(0)}%`,
+        ...i.rows.slice(0, 8).map(r => `- ${nameOf(r.k)} 占 ${r.pct.toFixed(1)}%：${[...r.kinds].sort((a, b) => b[1].ms - a[1].ms).slice(0, 3).map(([k, x]) => `${k} ${x.n} 次 ${fmt(x.ms)}`).join('；')}`), ''].join('\n');
+}
+function crashLine(hb) {
+    return `最后记录 ${hb?.t ? zhDate(hb.t) : '?'}，${hb?.vis === 'hidden' ? '在后台' : '在前台'}${hb?.heap ? `，内存 ${hb.heap} MB` : ''}，元素 ${hb?.nodes || '?'} 个，开着 ${(hb?.open || []).map(id => DRAWER_ZH[id] || id).join('、') || '无'}，正在 ${hb?.op || '无'}`;
 }
 function reportMarkdown(list, check) {
-    const L = [`# 听诊喵报告 ${new Date().toLocaleString()}`, `浏览器：${navigator.userAgent}`, `能否点名到具体插件：${loafSupported ? '能' : '不能（这个浏览器只给卡顿时长）'}`, ''];
-    if (blackbox?.crashed) { const hb = blackbox.prev || {}; L.push(`> ⚠️ 这次打开之前，页面是意外中断的（最后记录 ${hb.t ? new Date(hb.t).toLocaleString() : '?'}，${hb.vis === 'hidden' ? '在后台' : '在前台'}，内存 ${hb.heap ?? '?'} MB，元素 ${hb.nodes || '?'} 个，开着 ${(hb.open || []).join('、') || '无'}，正在 ${hb.op || '无'}）`, ''); }
-    if (check) L.push(checkMarkdown(check));
-    if (lastProbe) L.push(probeMarkdown(lastProbe));
+    const v = '0.5.0';
+    const L = [`# 听诊喵报告 ${zhDate(Date.now())}（v${v}）`, `浏览器：${navigator.userAgent}`, `窗口 ${innerWidth}×${innerHeight}；卡顿来源：${{ loaf: '能点名到代码', longtask: '只有时长', drift: '只有时长（靠心跳估算）' }[stallSource]}`, ''];
+    if (blackbox.crashed) L.push(`> ⚠️ 这次打开之前，页面是意外中断的（${crashLine(blackbox.prev)}）`, '');
+    if (check) {
+        const f = findings();
+        L.push('## 结论', ...(f.length ? f.map((x, i) => `${i + 1}. **${x.title}**${x.act?.on ? '（已临时关掉）' : ''}：${x.why}${x.tech ? ` \`${x.tech}\`` : ''}`) : ['没找到明显的问题。']), '');
+        if (lastProbe) L.push(probeMarkdown(lastProbe));
+        L.push(checkMarkdown(check), idleMarkdown());
+    }
     L.push('## 账本（最卡的在前）');
     for (const op of list) L.push('', opMarkdown(op));
     return L.join('\n');
 }
+function fullReport() {
+    lastCheck = checkup();
+    return reportMarkdown(ops.filter(worth).sort((a, b) => feltMs(b) - feltMs(a)).slice(0, 12), lastCheck);
+}
+function prevMarkdown() {
+    const st = blackbox.stored || { log: [] };
+    return ['# 听诊喵·刷新前的记录', blackbox.crashed ? `> ⚠️ 上次页面是**意外中断**的（${crashLine(blackbox.prev)}）` : '> 上次是正常离开的。', '', ...(st.log || []).flatMap(x => [x.md, ''])].join('\n');
+}
 
 // ════════════════ 11. 界面 ════════════════
 var ui = (() => {
-    let root, pill, panel, body, tab = 'ops', open = false, pending = false, openId = null, lastCheck = null;
+    let root, pill, panel, body, tab = 'now', open = false, pending = false, openId = null, showIdle = false;
+    let running = false, msg = '', after = null; // after：临时关掉某样东西之后的前后对比
     const h = (tag, attrs = {}, ...kids) => {
         const el = document.createElement(tag);
         for (const [k, v] of Object.entries(attrs)) {
             if (v == null || v === false) continue;
             if (k === 'class') el.className = v; else if (k.startsWith('on')) el.addEventListener(k.slice(2), v); else el.setAttribute(k, v === true ? '' : v);
         }
-        for (const c of kids.flat(3)) if (c != null && c !== false) el.append(c.nodeType ? c : document.createTextNode(String(c)));
+        for (const c of kids.flat(3)) if (c != null && c !== false && c !== '') el.append(c.nodeType ? c : document.createTextNode(String(c)));
         return el;
     };
     const btn = (text, fn, cls = '', title = '') => h('button', { type: 'button', class: 'tzm-btn ' + cls, onclick: fn, title: title || null }, text);
+    const toast = (kind, text) => { try { window.toastr?.[kind]?.(text, '听诊喵'); } catch {} };
 
     // ── 徽章：可拖动，位置记在 settings.pos（相对视口的比例） ──
+    const narrow = () => innerWidth < 600;
     function placePill() {
         const p = settings.pos || { x: 0.01, y: 0.82 };
         const r = pill.getBoundingClientRect();
-        const x = Math.min(Math.max(0, p.x * innerWidth), innerWidth - r.width);
-        const y = Math.min(Math.max(0, p.y * innerHeight), innerHeight - r.height);
-        pill.style.left = x + 'px'; pill.style.top = y + 'px';
+        pill.style.left = Math.min(Math.max(0, p.x * innerWidth), innerWidth - r.width) + 'px';
+        pill.style.top = Math.min(Math.max(0, p.y * innerHeight), innerHeight - r.height) + 'px';
         if (open) placePanel();
     }
     function placePanel() {
-        const r = pill.getBoundingClientRect();
-        const w = Math.min(560, innerWidth - 16);
+        panel.classList.toggle('sheet', narrow()); // 手机：贴底的抽屉，位置全归 CSS
+        if (narrow()) { panel.removeAttribute('style'); return; }
+        const r = pill.getBoundingClientRect(), w = 480;
         panel.style.width = w + 'px';
-        const left = Math.min(Math.max(8, r.left), innerWidth - w - 8);
-        panel.style.left = left + 'px';
+        panel.style.left = Math.min(Math.max(8, r.left), innerWidth - w - 8) + 'px';
         // 徽章在下半屏 → 面板往上开；在上半屏 → 往下开
-        if (r.top > innerHeight / 2) { panel.style.top = ''; panel.style.bottom = (innerHeight - r.top + 6) + 'px'; panel.style.maxHeight = Math.max(200, r.top - 14) + 'px'; }
-        else { panel.style.bottom = ''; panel.style.top = (r.bottom + 6) + 'px'; panel.style.maxHeight = Math.max(200, innerHeight - r.bottom - 14) + 'px'; }
+        if (r.top > innerHeight / 2) { panel.style.top = ''; panel.style.bottom = (innerHeight - r.top + 6) + 'px'; panel.style.maxHeight = Math.min(680, r.top - 14) + 'px'; }
+        else { panel.style.bottom = ''; panel.style.top = (r.bottom + 6) + 'px'; panel.style.maxHeight = Math.min(680, innerHeight - r.bottom - 14) + 'px'; }
     }
     function makeDraggable() {
         let start = null, moved = false;
@@ -1147,20 +1510,16 @@ var ui = (() => {
             if (!moved && Math.hypot(dx, dy) < 6) return;
             moved = true; pill.classList.add('dragging');
             const r = pill.getBoundingClientRect();
-            const x = Math.min(Math.max(0, start.ox + dx), innerWidth - r.width);
-            const y = Math.min(Math.max(0, start.oy + dy), innerHeight - r.height);
-            pill.style.left = x + 'px'; pill.style.top = y + 'px';
+            pill.style.left = Math.min(Math.max(0, start.ox + dx), innerWidth - r.width) + 'px';
+            pill.style.top = Math.min(Math.max(0, start.oy + dy), innerHeight - r.height) + 'px';
             if (open) placePanel();
         });
-        const end = e => {
+        pill.addEventListener('pointerup', () => {
             if (!start) return;
             start = null; pill.classList.remove('dragging');
-            if (moved) {
-                const r = pill.getBoundingClientRect();
-                settings.pos = { x: r.left / innerWidth, y: r.top / innerHeight }; saveSettings();
-            } else toggle();
-        };
-        pill.addEventListener('pointerup', end);
+            if (moved) { const r = pill.getBoundingClientRect(); settings.pos = { x: r.left / innerWidth, y: r.top / innerHeight }; saveSettings(); }
+            else toggle();
+        });
         pill.addEventListener('pointercancel', () => { start = null; pill.classList.remove('dragging'); });
         pill.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
         addEventListener('resize', () => placePill());
@@ -1168,239 +1527,207 @@ var ui = (() => {
 
     function build() {
         root = h('div', { id: 'tzm-root' });
-        pill = h('div', { class: 'tzm-pill', role: 'button', tabindex: '0', title: '听诊喵｜按住可以拖动，点一下看账本' },
-            h('span', { class: 'tzm-face' }, '😺'), h('span', { class: 'tzm-load' }, '顺'));
-        panel = h('div', { class: 'tzm-panel', hidden: true });
-        const bar = h('div', { class: 'tzm-bar' },
-            h('strong', {}, '听诊喵'),
-            h('span', { class: 'tzm-state' }),
-            h('span', { class: 'tzm-grow' }),
-            btn('复制报告', copyReport, 'tzm-primary', '把最卡的几次 + 体检结果复制下来，粘给帮你看的人'),
-            btn('存到电脑', () => saveReport(fullReport(), 'report'), 'tzm-primary', '存进酒馆的数据文件夹，用文件发给别人看，不用复制粘贴'),
-            btn('标记', () => { const n = prompt('给接下来要做的操作起个名字（比如「换字体」）：', ''); if (n) openOp(n, '手动'); }, '', '自动没认出你的操作时，手动开一笔账'),
-            btn('清空', () => { ops.length = 0; cur = null; render(); }),
-            btn('暂停', () => { settings.recording = !settings.recording; saveSettings(); if (!settings.recording) closeOp(); render(); }, 'tzm-rec'),
-            btn('×', () => toggle(false), '', '收起'));
-        const tabs = h('div', { class: 'tzm-tabs' },
-            tabBtn('ops', '账本'), tabBtn('idle', '空转'), tabBtn('check', '体检'), tabBtn('help', '怎么看'));
-        body = h('div', { class: 'tzm-body' });
-        panel.append(bar, tabs, body);
+        pill = h('div', { class: 'tzm-pill', role: 'button', tabindex: '0', 'aria-label': '听诊喵' }, h('span', { class: 'tzm-face' }, '😺'), h('span', { class: 'tzm-load' }, '顺'));
+        const tabBtn = (id, text) => h('button', { type: 'button', class: 'tzm-tab', 'data-tab': id, onclick: () => { tab = id; if (id === 'check') lastCheck = checkup(); render(); body.scrollTop = 0; } }, text);
+        panel = h('div', { class: 'tzm-panel', hidden: true, role: 'dialog', 'aria-label': '听诊喵' },
+            h('div', { class: 'tzm-bar' }, h('div', { class: 'tzm-tabs' }, tabBtn('now', '结论'), tabBtn('ops', '账本'), tabBtn('check', '体检'), tabBtn('more', '设置')), h('button', { type: 'button', class: 'tzm-x', 'aria-label': '收起', title: '收起', onclick: () => toggle(false) }, '✕')),
+            body = h('div', { class: 'tzm-body' }));
         root.append(panel, pill);
-        root.addEventListener('keydown', e => e.stopPropagation());
+        root.addEventListener('keydown', e => { if (e.key === 'Escape' && open) toggle(false); e.stopPropagation(); });
         // 酒馆在 <html> 上听 touchstart / mousedown：按到打开的面板外面就把面板关掉。按听诊喵不该关你的世界书
         for (const t of ['mousedown', 'touchstart']) root.addEventListener(t, e => e.stopPropagation(), { passive: true });
         document.body.append(root);
         root.hidden = !settings.widget || !settings.on;
-        makeDraggable();
-        placePill();
+        makeDraggable(); placePill();
     }
-    function tabBtn(id, text) { return h('button', { type: 'button', class: 'tzm-tab', 'data-tab': id, onclick: () => { tab = id; if (id === 'check') lastCheck = null; render(); } }, text); }
-    function toggle(v = !open) { open = v; panel.hidden = !open; if (open) { placePanel(); render(); } }
-    function dirty() { if (!open || pending) return; pending = true; ORIG.setTimeout(() => { pending = false; render(); }, 700); }
+    function toggle(v = !open) { open = v; panel.hidden = !open; pill.classList.toggle('behind', open); if (open) { placePanel(); render(); } }
+    // 记账引起的刷新：正在看细节 / 听诊时不重画，免得手指底下的东西跑掉
+    function dirty() { if (!open || pending || running) return; pending = true; ORIG.setTimeout(() => { pending = false; if (!running && (tab === 'now' || (tab === 'ops' && !openId))) render(); }, 1000); }
 
-    function barRow(name, ms, max, cls = '') {
-        return h('div', { class: 'tzm-row ' + cls },
-            h('span', { class: 'tzm-who', title: name }, name),
-            h('span', { class: 'tzm-barw' }, h('i', { style: `width:${Math.max(2, Math.round(ms / max * 100))}%` })),
-            h('span', { class: 'tzm-ms' }, fmt(ms)));
+    // ── 结论页 ──
+    function crashBox() {
+        const st = blackbox.stored;
+        if (blackbox.dismissed || (tab === 'now' ? !blackbox.crashed : blackbox.crashed || !st?.log?.length)) return null; // 崩溃放结论页，普通的旧记录放账本页
+        const hb = blackbox.prev || {};
+        return h('div', { class: 'tzm-card ' + (blackbox.crashed ? 'bad' : '') },
+            h('b', {}, blackbox.crashed ? '上次页面是意外中断的' : `刷新前留下了 ${st.log.length} 笔卡顿`),
+            blackbox.crashed ? h('p', {}, `${hb.t ? zhTime(hb.t) + ' 断的' : ''}${hb.open?.length ? '，当时开着' + hb.open.map(id => DRAWER_ZH[id] || id).join('、') : ''}${hb.heap ? `，内存 ${hb.heap} MB` : ''}。手机内存不够时，系统会直接把页面杀掉重载，看起来就像「掉回了聊天页」。`) : null,
+            h('div', { class: 'tzm-actions' }, btn('复制那次的记录', () => copy(prevMarkdown())), btn('知道了', () => { blackbox.dismissed = true; render(); })));
+    }
+    function findingCard(f, i) {
+        const a = f.act;
+        return h('div', { class: 'tzm-card ' + (a?.on ? 'off' : f.level) },
+            h('div', { class: 'tzm-title' }, h('span', { class: 'tzm-no' }, i + 1), h('b', {}, f.title)),
+            h('p', {}, f.why),
+            f.how && !a?.on ? h('p', { class: 'tzm-how' }, '怎么办：' + f.how) : null,
+            a?.on ? h('p', { class: 'tzm-how' }, `已临时关掉${a.what || '这份样式'}，刷新页面会自动恢复。`) : null,
+            after?.id === f.id ? h('p', { class: 'tzm-after' }, after.text) : null,
+            h('div', { class: 'tzm-actions' },
+                f.fix ? btn(f.fix.text, () => runFix(f), 'tzm-primary') : null,
+                a ? btn(a.on ? '恢复' : '先关掉试试', () => act(f), a.on ? '' : 'tzm-primary') : null,
+                f.opId ? btn('看这笔账', () => { tab = 'ops'; showIdle = ops.find(o => o.id === f.opId)?.kind === '后台'; openId = f.opId; render(); }) : null));
+    }
+    // 会记住的设置：改完留一张「改回去」
+    let undo = null;
+    function runFix(f) {
+        const old = f.fix.run();
+        if (!old) return toast('error', '没改成，手动调一下吧');
+        if (lastProbe) lastProbe.panelHide = null; // 面板变了，旧数字作废
+        undo = { text: `已${f.fix.text}。`, back: () => { f.fix.back(old); undo = null; ORIG.setTimeout(() => { lastCheck = checkup(); render(); }, 1500); }, backText: `${f.fix.backText}（${old} 条）` };
+        ORIG.setTimeout(() => { lastCheck = checkup(); render(); }, 1500);
+    }
+    function act(f) {
+        const a = f.act;
+        after = null;
+        if (a.on) a.undo();
+        else if (a.measure) { const b = quickTotal(); a.off(); const n = quickTotal(); after = { id: f.id, text: `整页重算：${fmt(b)} → ${fmt(n)}。现在去做刚才卡的事，感觉一下。` }; }
+        else { a.off(); after = { id: f.id, text: '现在去做刚才卡的事，感觉一下。' }; }
+        render();
+    }
+    function viewNow() {
+        const list = findings(), top = list.find(f => !f.act?.on);
+        const out = [crashBox()];
+        const head = running ? '正在听…' : top ? '最该先动的：' : lastProbe ? '这个界面没听出毛病' : ops.some(worth) ? '卡过，但还没找到能动手的地方' : '目前挺顺';
+        out.push(h('div', { class: 'tzm-hero' },
+            h('div', { class: 'tzm-head' }, head),
+            running ? h('p', { class: 'tzm-msg' }, msg) : top ? h('p', { class: 'tzm-big' }, top.title.replace(/：.*$/, '')) : h('p', {}, lastProbe ? '样式、动画、闲时负载都正常。要是换个界面又卡，就在那边再听一次。' : '停在让你觉得卡的界面，点一下，二十秒左右出结果。听的时候先别操作。'),
+            h('div', { class: 'tzm-actions' },
+                running ? btn('停下', () => { probeStop = true; }) : btn(lastProbe ? '在当前界面再听一次' : '听一听这个界面', () => listen(false), 'tzm-primary tzm-cta'),
+                !running && (list.length || ops.some(worth)) ? btn('复制报告', () => copy(fullReport())) : null,
+                !running && (list.length || ops.some(worth)) ? btn('存到酒馆文件夹', saveReport) : null)));
+        if (undo && !running) out.push(h('div', { class: 'tzm-card off' }, h('b', {}, undo.text), h('p', {}, '再听一次，看快了多少。'), h('div', { class: 'tzm-actions' }, btn(undo.backText, undo.back))));
+        if (!running) out.push(...list.slice(0, 8).map(findingCard));
+        return out;
+    }
+    async function listen(deep) {
+        if (running) return;
+        running = true; after = null; msg = '准备…'; render();
+        try {
+            lastCheck = checkup();
+            await cssProbe(m => { msg = m; const el = body.querySelector('.tzm-msg'); if (el) el.textContent = m; }, deep);
+            if (lastProbe?.restoreOk === false) toast('warning', '听完后页面样子和之前不完全一样，刷新一下酒馆就好');
+        } catch (e) { toast('error', '没听成：' + (e?.message || e)); console.error('[听诊喵] 实测失败', e); }
+        finally { running = false; render(); body.scrollTop = 0; }
+    }
+
+    // ── 账本页 ──
+    function bar(name, pct, right) {
+        return h('div', { class: 'tzm-row' }, h('div', { class: 'tzm-rowtop' }, h('span', { class: 'tzm-who' }, name), h('span', { class: 'tzm-ms' }, right)),
+            h('span', { class: 'tzm-barw' }, h('i', { style: `width:${Math.min(100, Math.max(2, pct))}%` })));
     }
     function opView(op) {
-        const box = h('div', { class: 'tzm-detail' });
-        const v = verdict(op);
-        box.append(h('p', { class: 'tzm-verdict ' + v.level }, v.text));
-        const cs = culprits(op).filter(c => c.k !== 'self');
-        if (cs.length) {
-            box.append(h('h4', {}, '谁的锅'));
-            const max = cs[0].score;
-            for (const c of cs.slice(0, 5)) {
-                const a = advice(c);
-                box.append(h('div', { class: 'tzm-culprit' },
-                    barRow(nameOf(c.k), c.score, max),
-                    h('p', {}, explain(c)),
-                    a ? h('p', { class: 'tzm-advice' }, '👉 ' + a) : null));
-            }
+        const v = verdict(op), cs = culprits(op), box = h('div', { class: 'tzm-detail' });
+        box.append(h('p', {}, v.text));
+        for (const c of cs.slice(0, 5)) {
+            const a = advice(c.k);
+            box.append(h('div', { class: 'tzm-culprit' }, bar(nameOf(c.k), c.pct, c.pct + '%'), h('p', {}, explain(c)), a && c === cs[0] ? h('p', { class: 'tzm-how' }, '怎么确认：' + a) : null));
         }
-        if (op.notes.length) {
-            box.append(h('h4', {}, '发生了什么'));
-            box.append(h('ul', { class: 'tzm-notes' }, op.notes.slice(0, 30).map(n => h('li', {}, h('span', { class: 'tzm-t' }, `+${fmtS(n.t)}`), ' ', n.text))));
-        }
+        if (op.notes.length) box.append(h('details', {}, h('summary', {}, `发生了什么（${op.notes.length} 条）`), h('ul', { class: 'tzm-notes' }, op.notes.slice(0, 40).map(n => h('li', {}, h('span', { class: 'tzm-t' }, `+${fmtS(n.t)}`), ' ', n.text)))));
         const lf = rowsLf(op), cb = rowsCb(op).filter(r => r.ms >= 1).slice(0, 15);
-        const det = h('details', { class: 'tzm-tech' }, h('summary', {}, '技术细节（给帮忙看的人）'));
-        det.append(h('p', {}, `卡住的瞬间（超过 50 毫秒的帧）${op.frames} 个，共 ${fmt(op.frameMs)}，最长一个 ${fmt(op.longest)}；各种回调自身时间合计 ${fmt(totalCb(op))}。两边统计方式不同，有重叠，别相加。`));
-        if (lf.length) { const mx = lf[0].total; det.append(h('h5', {}, '卡住的瞬间里，时间花在'), lf.slice(0, 10).map(r => barRow(label(r.k) + (r.forced > 1 ? `（含强制排版 ${fmt(r.forced)}）` : ''), r.total, mx))); }
-        if (cb.length) {
-            const t = h('table', { class: 'tzm-table' }, h('tr', {}, h('th', {}, '来源'), h('th', {}, '在做什么'), h('th', {}, '次数'), h('th', {}, '合计'), h('th', {}, '最慢')));
-            for (const r of cb) t.append(h('tr', {}, h('td', {}, nameOf(r.who)), h('td', {}, plainKind(r.kind)), h('td', {}, r.n), h('td', {}, fmt(r.ms)), h('td', {}, fmt(r.max))));
-            det.append(h('h5', {}, '回调明细（包括很短的）'), t);
-        }
-        if (op.heavy.length) det.append(h('h5', {}, '最重的几段脚本'), h('ul', {}, op.heavy.slice(0, 5).map(x => h('li', {}, `${fmt(x.ms)}${x.n > 1 ? `（${x.n} 次）` : ''} ${label(x.who)}｜${x.invoker || ''}｜${x.fn || '匿名'}｜${x.src}`))));
+        const det = h('details', {}, h('summary', {}, '技术细节'), h('p', {}, `长帧 ${op.frames} 个，共 ${fmt(op.frameMs)}；回调自身合计 ${fmt(totalCb(op))}。两种统计有重叠，别相加。`));
+        if (lf.length) det.append(h('ul', {}, lf.slice(0, 10).map(r => h('li', {}, `${label(r.k)} ${fmt(r.total)}${r.forced > 1 ? `（强制排版 ${fmt(r.forced)}）` : ''}`))));
+        if (cb.length) det.append(h('table', { class: 'tzm-table' }, h('tr', {}, ['来源', '在做什么', '次数', '合计', '最慢'].map(x => h('th', {}, x))), cb.map(r => h('tr', {}, [nameOf(r.who), plainKind(r.kind), r.n, fmt(r.ms), fmt(r.max)].map(x => h('td', {}, x))))));
+        if (op.heavy.length) det.append(h('ul', {}, op.heavy.slice(0, 5).map(x => h('li', {}, `${fmt(x.ms)} ${label(x.who)}｜${x.invoker || ''}｜${x.fn || '匿名'}｜${x.src}`))));
         box.append(det, h('div', { class: 'tzm-actions' }, btn('复制这一笔', () => copy(reportMarkdown([op])))));
         return box;
     }
-    function renderOps(list, emptyText) {
-        if (!list.length) return [h('p', { class: 'tzm-empty' }, emptyText)];
-        return list.map(op => {
-            const v = verdict(op);
-            const top = culprits(op).filter(c => c.k !== 'self')[0];
-            const row = h('div', { class: 'tzm-op ' + v.level + (op === cur ? ' live' : '') + (openId === op.id ? ' open' : ''), onclick: () => { openId = openId === op.id ? null : op.id; render(); } },
-                h('div', { class: 'tzm-op-head' },
-                    h('span', { class: 'tzm-time' }, new Date(op.wall).toLocaleTimeString()),
-                    h('span', { class: 'tzm-name' }, op.name, op === cur ? h('span', { class: 'tzm-live' }, ' 记录中…') : null),
+    function viewOps() {
+        const seg = h('div', { class: 'tzm-seg' }, btn('我的操作', () => { showIdle = false; openId = null; render(); }, showIdle ? '' : 'on'), btn('没在操作时', () => { showIdle = true; openId = null; render(); }, showIdle ? 'on' : ''));
+        const list = ops.filter(o => (o.kind === '后台') === showIdle && (worth(o) || o.id === openId || o.kind === '手动' || compare(o)?.better)).reverse();
+        const out = [seg, showIdle ? null : crashBox()];
+        if (showIdle) {
+            const i = idleLoad();
+            if (i.wall) out.push(h('p', { class: 'tzm-hint' }, `最近 ${fmtS(i.wall)} 没操作的时间里，这些东西一直在跑：`), h('div', { class: 'tzm-culprit' }, i.rows.filter(r => r.pct >= 0.5).slice(0, 6).map(r => bar(nameOf(r.k), r.pct, r.pct.toFixed(1) + '%'))));
+            else out.push(h('p', { class: 'tzm-hint' }, '放着不动半分钟左右，这里就会有数。'));
+        }
+        if (!list.length) out.push(h('p', { class: 'tzm-empty' }, showIdle ? '没操作的时候没卡过。' : '还没有卡过的操作。去做一遍让你觉得卡的事，再回来看。'));
+        for (const op of list) {
+            const v = verdict(op), top = culprits(op)[0], cmp = compare(op), on = openId === op.id;
+            out.push(h('div', { class: 'tzm-op ' + v.level + (on ? ' open' : '') },
+                h('button', { type: 'button', class: 'tzm-op-head', 'aria-expanded': String(on), onclick: () => { openId = on ? null : op.id; render(); } },
+                    h('span', { class: 'tzm-name' }, op.name, h('span', { class: 'tzm-sub' }, zhTime(op.wall) + (op === cur ? ' · 记录中' : top && v.level !== 'ok' ? ' · ' + nameOf(top.k) : ''))),
                     h('span', { class: 'tzm-tag ' + v.level }, v.head)),
-                top && v.level !== 'ok' ? h('div', { class: 'tzm-op-sub' }, '主要是：' + nameOf(top.k)) : null);
-            return openId === op.id ? [row, opView(op)] : [row];
-        }).flat();
+                cmp ? h('p', { class: 'tzm-cmp ' + (cmp.better ? 'ok' : 'bad') }, cmp.text) : null,
+                on ? opView(op) : null));
+        }
+        return out;
     }
+
+    // ── 体检页 ──
+    function viewCheck() {
+        const c = lastCheck || (lastCheck = checkup()), p = lastProbe;
+        const li = (k, v, tip) => h('div', { class: 'tzm-kv' }, h('span', {}, k), h('b', {}, v), tip ? h('small', {}, tip) : null);
+        const out = [h('h4', {}, '哪份样式慢')];
+        if (running) out.push(h('p', { class: 'tzm-msg' }, msg), h('div', { class: 'tzm-actions' }, btn('停下', () => { probeStop = true; })));
+        else {
+            if (p) {
+                out.push(h('p', {}, `${p.at} 量的：整页重算一次 ${fmt(p.base.total)}。${p.base.total < 60 ? '很轻。' : p.base.total < 200 ? '还行。' : '偏重，每次展开面板、弹键盘都会顿一下。'}`));
+                const rows = p.sheets.filter(x => x.saved > Math.max(5, p.base.total * 0.05)).slice(0, 6), mx = p.base.total;
+                out.push(h('div', { class: 'tzm-culprit' }, rows.map(x => bar(x.name, x.saved / mx * 100, '省 ' + fmt(x.saved)))));
+                const sec = p.sections.filter(x => x.saved > Math.max(5, p.base.total * 0.05)).slice(0, 6);
+                if (p.sections.length) out.push(h('h4', {}, '主题里的哪一段'), sec.length ? h('div', { class: 'tzm-culprit' }, sec.map(x => bar('「' + x.name + '」', x.saved / mx * 100, '省 ' + fmt(x.saved)))) : h('p', {}, '没有特别慢的段。'));
+            }
+            out.push(h('p', { class: 'tzm-hint' }, '细查会把每份样式、主题的每一段都单独量一遍，要几十秒到几分钟，期间别操作。'), h('div', { class: 'tzm-actions' }, btn('细查主题和全部样式', () => listen(true), 'tzm-primary')));
+        }
+        out.push(h('h4', {}, '页面底子'), h('div', { class: 'tzm-kvs' },
+            li('页面元素', c.nodes, c.regions.filter(x => x.open && x.n >= 200).slice(0, 4).map(x => `${x.name} ${x.n}`).join('、')),
+            li('聊天消息', c.mes + ' 条'), c.wiEntries ? li('世界书摊开', c.wiEntries + ' 条') : null,
+            li('内嵌页面', c.iframes, c.mesFrames ? `其中 ${c.mesFrames} 个在消息里` : ''),
+            li('CSS 规则', c.cssRules), li('字体', `${c.fontsLoaded} / ${c.fontsTotal}`, '已加载 / 登记'),
+            li('毛玻璃', c.blur + ' 处'), li('动画', c.animTotal + ' 个'), c.heap != null ? li('脚本内存', c.heap + ' MB') : null));
+        const names = l => l.slice(0, 8).map(([k, n]) => `${label(k)}×${n}`).join('、') || '无';
+        out.push(h('details', {}, h('summary', {}, '谁装了观察器和定时器'), h('p', {}, '盯着页面变化的：' + names(c.observers)), h('p', {}, '循环定时器：' + names(c.intervals))));
+        if (c.anims.length) out.push(h('details', {}, h('summary', {}, '正在播放的动画'), h('ul', {}, c.anims.map(a => h('li', {}, `${a.infinite ? '♾ ' : ''}${a.k} × ${a.n}${a.cheap ? '（不费电）' : a.props ? '（' + a.props + '）' : ''}`)))));
+        return out;
+    }
+
+    // ── 设置页 ──
+    function viewMore() {
+        const check = (key, text) => h('label', { class: 'tzm-check' }, h('input', { type: 'checkbox', checked: settings[key], onchange: e => { settings[key] = e.target.checked; saveSettings(); } }), ' ' + text);
+        return [
+            h('h4', {}, '徽章'), h('p', {}, '😺 最近 5 秒没有超过 0.2 秒的停顿　😾 有一下超过 0.2 秒　🙀 超过 1 秒。按住可以拖走。'),
+            h('div', { class: 'tzm-actions' }, btn('收起徽章，继续记', () => { toggleWidget(false); toast('info', '在输入框左边的魔杖菜单里可以叫回来'); }), btn('整个关掉', () => setOn(false))),
+            h('h4', {}, '账本'), h('p', {}, '每个操作自动记一笔，同一件事会和上次比，方便你看改完有没有变快。没认出来的操作可以自己起名。'),
+            h('div', { class: 'tzm-actions' }, btn(settings.recording ? '暂停记录' : '继续记录', () => { settings.recording = !settings.recording; saveSettings(); if (!settings.recording) closeOp(); render(); }),
+                btn('手动记一笔', () => { const n = prompt('接下来要做什么？（比如「换字体」）', ''); if (n) { openOp(n, '手动'); toggle(false); } }),
+                btn('清空账本', () => { ops.length = 0; idleLog.length = 0; cur = null; lastProbe = null; hist.clear(); render(); toast('success', '清空了'); })),
+            h('h4', {}, '记录哪些'), check('wrapListeners', '点击、滚动等事件处理（刷新后生效）'), check('wrapTimers', '定时器和动画循环（刷新后生效）'),
+            stallSource === 'loaf' ? null : h('p', { class: 'tzm-hint' }, '这个浏览器只告诉我们卡了多久，不说是谁。想点名到具体插件，用电脑的 Chrome / Edge 打开同一个酒馆。'),
+            h('p', { class: 'tzm-hint' }, 'v0.5.0 · @KKM · 只在本机记录，不上传。')];
+    }
+
     function render() {
         if (!open) return;
         selfDepth++;
         try {
-            root.querySelector('.tzm-state').textContent = settings.recording ? '● 记录中' : '⏸ 已暂停';
-            root.querySelector('.tzm-rec').textContent = settings.recording ? '暂停' : '继续';
-            root.querySelectorAll('.tzm-tab').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
-            body.replaceChildren();
-            if (tab === 'ops') {
-                const list = ops.filter(o => o.kind !== '后台' && (o === cur || worth(o) || o.kind === '手动')).slice().reverse();
-                body.append(prevBanner() || '', h('p', { class: 'tzm-hint' }, '你的每个操作记一笔。只列出有点卡的；点开看是谁的锅。'),
-                    ...renderOps(list, '还没有卡的操作。去做一遍让你觉得卡的事（换主题、换字体、开聊天……），再回来看。'));
-            } else if (tab === 'idle') {
-                body.append(h('p', { class: 'tzm-hint' }, '你什么都没做的时候，谁还在占着页面。每 30 秒记一笔，风扇狂转时看这里。'));
-                body.append(...renderOps(ops.filter(o => o.kind === '后台').slice().reverse(), '后台很安静，没人在偷偷跑。'));
-                const obs = [...active.observers].filter(([k, n]) => n > 0 && k !== 'self').sort((a, b) => b[1] - a[1]).slice(0, 8);
-                const its = [...active.intervals].filter(([k, n]) => n > 0 && k !== 'self').sort((a, b) => b[1] - a[1]).slice(0, 8);
-                if (obs.length) body.append(h('h4', {}, '一直开着的「盯页面」观察器'), h('p', { class: 'tzm-hint' }, '页面一变它们就会跑。流式输出时页面一直在变，它们越多越卡。'), h('ul', {}, obs.map(([k, n]) => h('li', {}, `${label(k)} × ${n}`))));
-                if (its.length) body.append(h('h4', {}, '一直在跑的循环定时器'), h('ul', {}, its.map(([k, n]) => h('li', {}, `${label(k)} × ${n}`))));
-            } else if (tab === 'check') {
-                body.append(probeBox());
-                const c = lastCheck || (lastCheck = checkup());
-                const li = (k, v, tip) => h('li', {}, h('b', {}, k), '：', v, tip ? h('span', { class: 'tzm-tip' }, '　' + tip) : null);
-                body.append(h('p', { class: 'tzm-hint' }, `${c.at} 的快照。没有标准答案，主要用来前后对比（比如换主题前后各体检一次）。`, ' ', btn('重新体检', () => { lastCheck = checkup(); render(); })));
-                body.append(h('ul', { class: 'tzm-check' },
-                    li('页面元素', `${c.nodes} 个`, `元素越多，每次排版越久`),
-                    li('元素都在哪', (c.regions || []).filter(x => x.n >= 200).map(x => `${x.name} ${x.n}${x.open ? '' : '（关着）'}`).join('、'),
-                        c.wiEntries > 30 ? `世界书一页摊开了 ${c.wiEntries} 个条目，把世界书底部「每页条目数」调到 20 左右会轻很多` : ''),
-                    li('内嵌页面', `${c.iframes} 个`, c.thScripts.length ? '酒馆助手脚本：' + c.thScripts.join('、') : ''),
-                    li('CSS 规则', `${c.cssRules} 条`, '最多的：' + c.bigSheets.slice(0, 3).map(s => `${s.name}(${s.n})`).join('、')),
-                    li('字体', `登记 ${c.fontsTotal} 个，已加载 ${c.fontsLoaded} 个`, c.fontFaceRules > 50 ? `@font-face ${c.fontFaceRules} 条，是分片字体` : ''),
-                    li('毛玻璃', `${c.blur} 处`, c.blur ? '很吃显卡，风扇转可能和它有关' : ''),
-                    li('正在播放的动画', `${c.animTotal} 个`, c.anims.some(a => a.infinite) ? '有无限循环的，见下面' : ''),
-                    c.heap != null ? li('脚本内存', c.heap + ' MB') : null));
-                if (c.anims.length) body.append(h('h4', {}, '动画（♾ = 无限循环，最费电）'), h('ul', {}, c.anims.map(a => h('li', {}, `${a.infinite ? '♾ ' : ''}${a.k} × ${a.n}${a.props ? '（动的是 ' + a.props + '）' : ''}`))));
-            } else {
-                body.append(h('div', { class: 'tzm-help' },
-                    h('h4', {}, '小徽章'),
-                    h('p', {}, '😺 顺：最近 5 秒没有超过 0.2 秒的卡顿（更短的人基本感觉不到）。'),
-                    h('p', {}, '😾 卡了 0.6 秒：最近 5 秒里有一下，你点了要等 0.6 秒才有反应。'),
-                    h('p', {}, '🙀 卡了 2.3 秒：很卡了。点开看是谁。'),
-                    h('p', {}, '酒馆切到后台时不计（浏览器会故意放慢后台页面，那时的数字没有意义）。'),
-                    h('p', {}, '按住徽章可以拖到别处，位置会记住。'),
-                    h('h4', {}, '账本'),
-                    h('p', {}, '你每做一个操作（点按钮、切主题、开聊天、开始生成……）记一笔，安静下来就结账。「最长卡 X 秒」是这一笔里最久的那一下（点了要等多久才有反应）；点开还能看到明显卡了几下、合起来多少。'),
-                    h('p', {}, '点开一笔：先看结论，再看「谁的锅」（排第一的最可疑，后面附了怎么确认），「发生了什么」是时间线。技术细节默认收起，那是给帮你排查的人看的。'),
-                    h('h4', {}, '遇到卡'),
-                    h('p', {}, '做一遍让你卡的事 → 点「复制报告」→ 粘给帮你看的人（或 AI）。'),
-                    h('p', {}, '如果结论是「浏览器·样式重算与排版」：停在卡的那个界面，去「体检」点「查 CSS」。它会把主题、各插件的样式、消息里的美化样式、整个聊天区轮流临时关掉再量，告诉你关掉哪个省得最多。查完自动恢复原样，不会改你的设置。'),
-                    h('h4', {}, '设置'),
-                    h('label', {}, h('input', { type: 'checkbox', checked: settings.wrapListeners, onchange: e => { settings.wrapListeners = e.target.checked; saveSettings(); } }), ' 统计事件处理（刷新后生效）'),
-                    h('br'),
-                    h('label', {}, h('input', { type: 'checkbox', checked: settings.wrapTimers, onchange: e => { settings.wrapTimers = e.target.checked; saveSettings(); } }), ' 统计定时器和动画循环（刷新后生效）'),
-                    h('br'),
-                    btn('收起小徽章', () => { toggleWidget(false); toastr?.info?.('输入框左边魔杖菜单里的「听诊喵」可以叫回来；收起时照样在后台记录'); })));
-            }
+            root.querySelectorAll('.tzm-tab').forEach(b => { const on = b.dataset.tab === tab; b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); });
+            const top = body.scrollTop;
+            body.replaceChildren(...({ now: viewNow, ops: viewOps, check: viewCheck, more: viewMore })[tab]().flat(3).filter(Boolean));
+            body.scrollTop = top;
         } finally { selfDepth--; }
     }
-    let probeRunning = false, probeMsg = '';
-    function probeBox() {
-        const box = h('div', { class: 'tzm-probebox' },
-            h('h4', {}, '🔍 查 CSS：是哪段样式拖慢的'),
-            h('p', { class: 'tzm-hint' }, '先停在让你卡的界面（比如世界书翻到那一页、把条目展开），再点。听诊喵会把样式一份份临时关掉再量，页面会闪几下。电脑上几十秒，手机上可能要几分钟，期间别操作。'),
-            btn(probeRunning ? '查着呢…' : (lastProbe ? '再查一次' : '查 CSS'), runProbe, 'tzm-primary'),
-            probeMsg ? h('span', { class: 'tzm-hint' }, '　' + probeMsg) : null);
-        const p = lastProbe;
-        if (p && !probeRunning) {
-            const theme = p.bySheet.find(x => x.name.startsWith('主题自定义'));
-            box.append(h('p', { class: 'tzm-verdict ' + (p.base.total > 500 ? 'bad' : p.base.total > 100 ? 'warn' : 'ok') },
-                `这个界面（${p.nodes} 个元素）整页重算一次要 ${fmt(p.base.total)}。` + (theme ? `关掉主题 CSS 后是 ${fmt(theme.m.total)}。` : '')));
-            const sheets = p.bySheet.filter(x => x.saved > Math.max(5, p.base.total * 0.05)).slice(0, 6);
-            if (sheets.length) {
-                box.append(h('h5', {}, '关掉哪份样式（或藏起聊天区）能省多少'));
-                for (const x of sheets) box.append(barRow(x.name, x.saved, Math.max(...sheets.map(y => y.saved))));
-            }
-            const sec = p.bySection.filter(x => x.saved > Math.max(5, p.base.total * 0.05)).slice(0, 6);
-            if (sec.length) {
-                box.append(h('h5', {}, '主题 CSS 里去掉哪一段能省多少'));
-                for (const x of sec) {
-                    const part = [['换 class 时', x.b0.cls - x.m.cls], ['改变量时', x.b0.vars - x.m.vars], ['排版时', x.b0.layout - x.m.layout]].sort((a, b) => b[1] - a[1])[0];
-                    box.append(h('div', { class: 'tzm-culprit' }, barRow('「' + x.name + '」', x.saved, Math.max(...sec.map(y => y.saved))), h('p', {}, `主要慢在${part[0]}`)));
-                }
-                box.append(h('p', { class: 'tzm-advice' }, '👉 把这个结果复制给帮你看的人（「复制报告」会带上），就能对着那一段改。'));
-            } else if (theme && theme.saved < p.base.total * 0.2) box.append(h('p', { class: 'tzm-hint' }, '主题不是主因。'));
-        }
-        return box;
-    }
-    async function runProbe() {
-        if (probeRunning) return;
-        probeRunning = true; probeMsg = ''; render();
-        try {
-            await cssProbe(m => { probeMsg = m; const sp = body.querySelector('.tzm-probebox > span.tzm-hint'); if (sp) sp.textContent = '　' + m; else render(); });
-            probeMsg = '';
-            if (lastProbe && lastProbe.restoreOk === false) toastr?.warning?.('查完后样式和之前不完全一样，刷新一下酒馆就好');
-            const path = await saveToServer(fullReport(), 'css').catch(() => null);
-            if (path) probeMsg = '结果已自动存到酒馆文件夹：' + path;
-        }
-        catch (e) { probeMsg = '没查成：' + (e?.message || e); console.error('[听诊喵] 查 CSS 失败', e); }
-        finally { probeRunning = false; render(); }
-    }
     function copy(text) {
-        const done = () => toastr?.success?.('报告已复制，可以直接粘贴给帮你看的人');
-        const fallback = () => { const ta = h('textarea'); ta.value = text; document.body.append(ta); ta.select(); document.execCommand('copy'); ta.remove(); done(); };
+        const done = () => toast('success', '报告已复制，粘给帮你看的人就行');
+        const fallback = () => { const ta = h('textarea', { style: 'position:fixed;opacity:0' }); ta.value = text; root.append(ta); ta.select(); document.execCommand('copy'); ta.remove(); done(); };
         if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).then(done, fallback); else fallback();
     }
-    function fullReport() {
-        const list = ops.filter(worth).sort((a, b) => b.longest - a.longest || b.blockMs - a.blockMs).slice(0, 12);
-        return reportMarkdown(list, checkup());
+    async function saveReport() {
+        try { toast('success', '已存到：' + await saveToServer(fullReport())); }
+        catch (e) { toast('error', '没存成：' + (e?.message || e) + '。可以改用「复制报告」'); console.error('[听诊喵] 存报告失败', e); }
     }
-    function copyReport() { copy(fullReport()); }
-    async function saveReport(text, tag) {
-        try { const path = await saveToServer(text, tag); toastr?.success?.('已存到酒馆文件夹：' + path + ''); return path; }
-        catch (e) { toastr?.error?.('没存成：' + (e?.message || e) + '。可以改用「复制报告」'); console.error('[听诊喵] 存报告失败', e); }
-    }
-    function prevMarkdown(st) {
-        const hb = st.hb || {};
-        const L = [`# 听诊喵·上次（刷新前）的记录`, st.crashed
-            ? `> ⚠️ 上次页面是**意外中断**的：最后一次心跳 ${hb.t ? new Date(hb.t).toLocaleString() : '?'}，当时${hb.vis === 'hidden' ? '酒馆在后台' : '酒馆在前台'}，脚本内存 ${hb.heap ?? '?'} MB，页面元素 ${hb.nodes || '?'} 个，打开着：${(hb.open || []).map(id => DRAWER_ZH[id] || id).join('、') || '无'}，正在：${hb.op || '无'}`
-            : '> 上次是正常离开的。', ''];
-        for (const x of st.log || []) L.push(x.md, '');
-        return L.join('\n');
-    }
-    function prevBanner() {
-        const st = blackbox.stored;
-        if (!st?.log?.length && !blackbox.crashed) return null;
-        const hb = blackbox.prev || {};
-        const box = h('div', { class: 'tzm-prev ' + (blackbox.crashed ? 'bad' : '') });
-        if (blackbox.crashed) box.append(h('p', {}, h('b', {}, '⚠️ 上次页面是意外中断的'), `（最后记录 ${hb.t ? new Date(hb.t).toLocaleTimeString() : '?'}${hb.vis === 'hidden' ? '，当时酒馆在后台' : ''}${hb.heap ? `，内存 ${hb.heap} MB` : ''}${hb.nodes ? `，页面 ${hb.nodes} 个元素` : ''}${hb.open?.length ? '，开着' + hb.open.map(id => DRAWER_ZH[id] || id).join('、') : ''}）。`),
-            h('p', { class: 'tzm-hint' }, '手机内存不够时，系统会直接把页面杀掉重新加载，看起来就像「世界书掉回了聊天页」。'));
-        if (st?.log?.length) box.append(h('p', { class: 'tzm-hint' }, `刷新前留下了 ${st.log.length} 笔卡顿记录。`));
-        box.append(h('div', { class: 'tzm-actions' }, btn('复制上次的记录', () => copy(prevMarkdown(st || { crashed: blackbox.crashed, hb, log: [] }))),
-            btn('存到电脑', () => saveReport(prevMarkdown(st || { crashed: blackbox.crashed, hb, log: [] }), 'last'))));
-        return box;
-    }
-    // 徽章：最近 5 秒里卡住的时间
-    const cbHist = [];
-    let lastCb = 0;
+    let shown = '';
     function tick() {
-        if (!settings.on) return;
+        if (!settings.on || !pill) return;
         const t = now();
-        while (recentFrames.length && recentFrames[0][0] < t - 5000) recentFrames.shift();
-        // 只看「最长的一下」：零碎的小卡顿加起来再多也感觉不到，感觉得到的是某一下点了没反应
+        for (let i = recentFrames.length - 1; i >= 0; i--) if (recentFrames[i][0] < t - 5000) recentFrames.splice(i, 1);
+        // 只看最长的一下：零碎的小卡顿加起来再多也感觉不到
         const worst = recentFrames.reduce((m, f) => Math.max(m, f[1]), 0);
-        if (!pill) return;
-        const [face, text, lv] = !settings.recording ? ['💤', '暂停', 'off']
-            : worst < FELT_MS ? ['😺', '顺', 'ok'] : worst < 1000 ? ['😾', '卡了 ' + fmtS(worst), 'warn'] : ['🙀', '卡了 ' + fmtS(worst), 'bad'];
+        const [face, text, lv] = !settings.recording ? ['💤', '暂停', 'off'] : worst < FELT_MS ? ['😺', '顺', 'ok'] : [worst < 1000 ? '😾' : '🙀', '卡了 ' + fmtS(worst), worst < 1000 ? 'warn' : 'bad'];
+        if (shown === text) return; // 没变就不碰页面
+        shown = text;
         pill.querySelector('.tzm-face').textContent = face;
         pill.querySelector('.tzm-load').textContent = text;
         pill.dataset.lv = lv;
-        pill.title = worst < FELT_MS ? '听诊喵｜最近 5 秒很顺。按住拖动，点一下看账本' : `听诊喵｜最近 5 秒里有一下卡了 ${fmtS(worst)}（点了没反应那么久）。按住拖动，点一下看账本`;
     }
     return { build, dirty, toggle, tick, render, setVisible(v) { if (root) { root.hidden = !v; if (v) placePill(); } } };
 })();
@@ -1423,6 +1750,7 @@ function setOn(v = !settings.on) {
         blackbox.write(false);
     } else {
         closeOp();
+        muteSheets([...muted.sheets], false); muted.timers.clear(); // 临时关掉的都还回去
         blackbox.write(true); // 主动关的，下次别当成崩溃
     }
     ui.setVisible(v);
@@ -1471,13 +1799,16 @@ function boot() {
         }
         syncToggleText();
         document.getElementById('tzm-qr')?.remove(); // 旧版放在快捷栏的 🩺，不再用
-        ctx?.eventSource?.once?.(ctx.eventTypes?.APP_READY || 'app_ready', () => {
-            ORIG.setTimeout(() => { if (cur?.name.startsWith('页面启动')) { cur.hold = false; cur.last = now(); } }, 1500);
-        });
-        if (document.readyState === 'complete') ORIG.setTimeout(() => { if (cur?.name.startsWith('页面启动')) cur.hold = false; }, 8000);
+        // 启动这笔账：等酒馆的加载画面消失再结（插件多的要半分钟）
+        const t0 = now();
+        const wait = ORIG.setInterval(() => {
+            if (document.getElementById('preloader') && now() - t0 < 120000) return;
+            ORIG.clearInterval(wait);
+            if (cur?.name.startsWith('页面启动')) { cur.hold = false; cur.last = now(); }
+        }, 500);
     } finally { selfDepth--; }
 }
 if (document.body) boot(); else document.addEventListener('DOMContentLoaded', boot, { once: true });
 
-// 给控制台用：SillyTavern 开发者可以 window.__tingzhenmiao.report()
-window.__tingzhenmiao = { ops, checkup, probe: cssProbe, get lastProbe() { return lastProbe; }, report: () => reportMarkdown(ops.slice().reverse(), checkup()), settings, label };
+// 给控制台用
+window.__tingzhenmiao = { version: '0.5.0', ops, checkup, probe: cssProbe, scan: scanSheets, findings, idleLoad, get lastProbe() { return lastProbe; }, report: fullReport, settings, label };
